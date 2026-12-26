@@ -20,7 +20,7 @@ Watch two branches start from the same snapshot. The demo drops a table in one b
 
 Run `make m2` to exercise the [managed template workflow](tools/m2/README.md). It reads a synthetic source over TLS, masks rows in memory and writes a new PostgreSQL database on independent storage. The operator publishes a generation only after a test restore, integrity checks and an authenticated branch login. Existing branches keep their original data through a refresh.
 
-The [masking policy](tools/m2/policy.json) explicitly lists every supported column. The lab tests schema drift, an interrupted import, a physical marker scan, competing publishers, revocation and reclamation. Only integer and text columns on plain public tables are in scope. Review the [trust and scale limits](tools/m2/README.md#trust-and-scale-limits) before evaluating a larger dataset.
+The [masking policy](tools/m2/policy.json) explicitly lists every supported column. The lab tests schema drift, an interrupted import, physical and logical marker scans, competing publishers, revocation and reclamation. The [masking guide](docs/masking.md) covers supported types, composite keys and sequence handling. Review the [trust and scale limits](tools/m2/README.md#trust-and-scale-limits) before evaluating a larger dataset.
 
 The optional [group restore lab](docs/group-restore.md) uses a separate guest and CSI driver. Single-volume branches require no group snapshot APIs.
 
@@ -44,9 +44,11 @@ Read the [operator guide](tools/m1/README.md) for the client Secret, TLS configu
 | `make test` | Go vet and race-enabled unit tests without a cluster |
 | `make envtest` | CRD defaults, validation and status behavior on a local API server and etcd |
 | `make generate manifests` | Regenerates Go deep copies and CRDs for review |
-| `make test-postgres` | Importer integration with local `initdb` and `pg_ctl` on PATH |
+| `make test-postgres` | Importer and restored-data checks with local `initdb` and `pg_ctl` on PATH |
 | `make m2` | Refresh and revoke managed snapshots in a fresh VM |
 | `make m2-group` | Optional CSI group capture, partial rollback and split WAL restore |
+| `make m2-group-live` | Longhorn split data and WAL restore under concurrent transactions in a separate 40 GiB guest |
+| `make scale` | [100 concurrent requests for ten slots](tools/scale/README.md), cross-team denials, authenticated queries and quota recovery |
 | `make demo` | Real PostgreSQL, networking, reconciliation and storage cleanup in a fresh VM |
 | `make m0 > m0.json` | Standalone [storage feasibility probe](tools/m0/README.md) with block usage and timing data |
 

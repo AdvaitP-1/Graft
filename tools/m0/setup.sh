@@ -33,7 +33,12 @@ modprobe zfs
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zfsutils-linux >/dev/null
 zfs version
-truncate -s 12G /var/tmp/graft-vdev
+case "${2:-small}" in
+    small) pool_size=12G ;;
+    large) pool_size=84G ;;
+    *) exit 1 ;;
+esac
+truncate -s "$pool_size" /var/tmp/graft-vdev
 zpool create -o ashift=12 -O mountpoint=none graft /var/tmp/graft-vdev
 
 fetch "https://github.com/k3s-io/k3s/releases/download/v1.36.8%2Bk3s1/$asset" k3s "$k3s_sha"
@@ -44,6 +49,7 @@ systemd-run --unit=k3s -p Delegate=yes -p KillMode=process /usr/local/bin/k3s se
 
 fetch "https://get.helm.sh/helm-v3.19.4-linux-$arch.tar.gz" helm.tgz "$helm_sha"
 tar -xzf helm.tgz "linux-$arch/helm"
+install -m 0755 "linux-$arch/helm" /usr/local/bin/helm
 fetch https://openebs.github.io/zfs-localpv/zfs-localpv-2.11.2.tgz driver.tgz \
     ac3c618b0a1d9bfc056b5c249ea7b7370dc30f47f5f3301d5449c92c983ac65a
 
@@ -57,6 +63,6 @@ until kubectl get node "$(hostname)" --request-timeout=5s >/dev/null 2>&1; do
     sleep 1
 done
 kubectl wait --for=condition=Ready nodes --all --timeout=120s
-"linux-$arch/helm" install zfs ./driver.tgz --namespace openebs --create-namespace --wait --timeout 5m
+helm install zfs ./driver.tgz --namespace openebs --create-namespace --wait --timeout 5m
 kubectl get nodes
 kubectl -n openebs get pods

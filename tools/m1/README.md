@@ -6,11 +6,11 @@ Run `make demo` from the repository root. The runner loads the Linux manager bin
 
 | Namespace | Contents |
 | --- | --- |
-| `graft-system` | One manager Deployment and its service account |
+| `graft-system` | Two manager replicas, one service account and an election Lease |
 | `graft-db` | Operator-controlled templates, snapshots, volumes, server Secrets, database Pods, Services and network policies |
 | `graft-preview` | Branch requests, client Secrets and test clients |
 
-The manager watches branch requests and reads related objects individually. Its two Roles allow it to read individual Secrets in both data namespaces. Keep unrelated credentials out of these namespaces. The demo verifies that it cannot list Secrets or read them in `kube-system`.
+The leader reconciles up to four branches concurrently. Indexed watches map template and labeled writer changes back to branch requests. The manager reads approval, credentials and ownership directly from the API. Runtime and preview Roles allow individual Secret reads. A third Role permits leader election in the system namespace. Drain older managers without leader election before starting this Deployment. Two replicas on one node protect against a manager exit only. Keep unrelated credentials out of these namespaces. The demo verifies that it cannot list Secrets or read them in `kube-system`.
 
 Only a trusted operator should manage the source and runtime objects. The [seed script](seed.sh) creates a synthetic PostgreSQL 18 fixture with 100,000 customers and 1,000 preferences, shuts it down cleanly and snapshots its single volume. The fixture uses local WAL, no external tablespaces, a single initial login and a one-row `public.graft_marker` table. The marker checks the fixture format. It cannot establish that arbitrary data is safe.
 
@@ -24,7 +24,7 @@ The branch spec is immutable. Its TTL starts at creation, defaults to two hours 
 2. Mount the Secret named by `status.secretName` read-only. It contains `host`, `port`, `database`, `username`, `password` and `ca.crt`. Keep values out of logs.
 3. Use the supplied service DNS name with `sslmode=verify-full`, the mounted CA file as `sslrootcert` and SCRAM authentication. Allow for a short delay while Kubernetes updates Service endpoints after a restart.
 
-[The client test](check.sh) mounts a sibling Secret solely to verify that both password and network isolation work. An application needs only its own Secret. Anyone able to create arbitrary Pods in this shared preview namespace can select labels and mount Secrets. Use one trusted team and a network policy enforcing CNI. This pilot has no hostile tenant isolation, masking, branch quotas or high availability.
+[The client test](check.sh) mounts a sibling Secret solely to verify that both password and network isolation work. An application needs only its own Secret. Anyone able to create arbitrary Pods in this shared preview namespace can select labels and mount Secrets. Use one trusted team per installation and a CNI that enforces network policy. See the [separate team and quota lab](../scale/README.md) and the [managed template workflow](../m2/README.md).
 
 ## Teardown and recovery
 

@@ -21,16 +21,5 @@ assert_empty preview get databasebranches,secrets
 assert_empty runtime get pods,pvc,services,secrets,networkpolicies -l graft.dev/branch-uid
 kubectl delete namespace graft-preview --timeout=60s
 
-kubectl -n graft-db delete databasetemplate main-pg
-kubectl -n graft-db delete volumesnapshot golden --timeout=60s
-kubectl -n openebs wait --for=delete zfssnapshots --all --timeout=60s
-kubectl -n graft-db delete pvc seed --timeout=60s
-deadline=$((SECONDS + 60))
-while true; do
-    remaining=$(kubectl get pv,volumesnapshotcontents,zfsvolumes,zfssnapshots -A -o name)
-    inventory=$(zfs list -H -t all -o name -r graft)
-    if [[ -z $remaining && $inventory == graft ]]; then break; fi
-    (( SECONDS < deadline )) || { echo "Storage is still allocated: $inventory $remaining" >&2; exit 1; }
-    sleep 1
-done
+bash tools/m1/cleanup.sh
 echo "M1 passed. No branch or template volumes remain."

@@ -51,4 +51,4 @@ Two fresh Apple silicon VMs ran the same probe using Lima 2.0.3, Linux 6.8.0-90-
 | Warm clone after destructive migration | 23.68 MiB | 23.70 MiB |
 | Namespace and backend reclamation | 28.255 s | 28.253 s |
 
-Both runs preserved the source and sibling and reclaimed every child dataset and snapshot. The increase after the migration illustrates why a small initial footprint is insufficient for sizing a storage pool. Reproduce the probe on your own hardware before budgeting for a workload. Multi-node scheduling, live production snapshots, concurrent provisioning and large-dataset performance remain untested.
+Both runs preserved the source and sibling and reclaimed every child dataset and snapshot. The increase after the migration illustrates why a small initial footprint is insufficient for sizing a storage pool. Reproduce the probe on your own hardware before budgeting for a workload. Use the separate [scale lab](../scale/README.md) to test concurrent provisioning and larger synthetic payloads. The probe does not measure multi-node scheduling or live production snapshots.

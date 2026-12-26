@@ -77,6 +77,15 @@ exec psql -XqAtw -v ON_ERROR_STOP=1 -c "$3"
 EOF
 }
 
+wait_for_client() {
+    local response deadline=$((SECONDS + 15))
+    until response=$(query "$1" 'SELECT 1' 2>&1); do
+        (( SECONDS < deadline )) || fail "$1 service did not respond: $response"
+        sleep 1
+    done
+    [[ $response == 1 ]] || fail "unexpected probe result for $1"
+}
+
 verify_fixture() {
     local result
     result=$(query "$1" "SELECT current_user = 'graft'
@@ -126,12 +135,15 @@ verify_cleanup() {
 }
 
 create_branch demo-a 5m
-earliest_expiry=$((SECONDS + 39))
-create_branch demo-b 40s
+sibling_ttl=75
+earliest_expiry=$((SECONDS + sibling_ttl - 1))
+create_branch demo-b "${sibling_ttl}s"
 [[ ${volume[demo-a]} != "${volume[demo-b]}" ]] || fail 'branches share a writable volume'
 create_client demo-a demo-b
 create_client demo-b demo-a
 preview wait --for=condition=Ready pod/client-demo-a pod/client-demo-b --timeout=30s
+wait_for_client demo-a
+wait_for_client demo-b
 verify_fixture demo-a
 verify_fixture demo-b
 verify_denials
@@ -149,12 +161,7 @@ writer="pod/graft-${uid[demo-a]}"
 runtime exec "$writer" -- sh -ec 'cd "$PGDATA" && mv .graft-ready .graft-pending && kill -INT 1'
 runtime wait --for=jsonpath='{.status.containerStatuses[0].restartCount}'=1 "$writer" --timeout=30s
 runtime wait --for=condition=Ready "$writer" --timeout=30s
-# EndpointSlice and network policy updates can lag Pod readiness.
-deadline=$((SECONDS + 15))
-until response=$(query demo-a 'SELECT 1' 2>&1); do
-    (( SECONDS < deadline )) || fail "service did not recover: $response"
-    sleep 1
-done
+wait_for_client demo-a
 persisted=$(query demo-a "SELECT to_regclass('public.preferences') IS NULL AND name = 'm1-changed' FROM customers WHERE id = 1")
 [[ $persisted == t ]] || fail 'migration lost after restart'
 preview delete pod client-demo-a client-demo-b --timeout=15s

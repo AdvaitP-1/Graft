@@ -3,6 +3,12 @@ set -euo pipefail
 source tools/m1/guest.sh
 : "${PG_IMAGE:?provide the pinned PostgreSQL image}"
 
+size=${GRAFT_SCALE_GIB:-0}
+case "$size" in
+    0) capacity=2 ;;
+    1|10|50) capacity=$((size + size / 4 + 2)) ;;
+    *) fail "expected 1, 10 or 50 GiB" ;;
+esac
 runtime create -f - <<EOF_DB
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -13,7 +19,7 @@ spec:
   accessModes: [ReadWriteOnce]
   resources:
     requests:
-      storage: 2Gi
+      storage: ${capacity}Gi
 ---
 apiVersion: v1
 kind: Pod
@@ -52,6 +58,14 @@ INSERT INTO customers SELECT i, 'customer-' || i FROM generate_series(1, 100000)
 CREATE TABLE preferences (customer_id integer PRIMARY KEY REFERENCES customers);
 INSERT INTO preferences SELECT generate_series(1, 1000);
 SQL
+if (( size > 0 )); then
+    runtime exec -i seed -- psql -Xq -U postgres -v ON_ERROR_STOP=1 -v gib="$size" <<'SQL'
+CREATE TABLE payload (id integer PRIMARY KEY, body text NOT NULL);
+ALTER TABLE payload ALTER COLUMN body SET STORAGE PLAIN;
+INSERT INTO payload SELECT i, repeat('x', 1024) FROM generate_series(1, :gib * 1048576) i;
+SELECT pg_database_size(current_database()) AS source_bytes;
+SQL
+fi
 runtime exec seed -- sh -ec 'kill -INT 1'
 runtime wait --for=jsonpath='{.status.phase}'=Succeeded pod/seed --timeout=60s
 runtime delete pod/seed --timeout=60s

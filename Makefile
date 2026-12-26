@@ -31,4 +31,11 @@ m2-group:
 	@bash tools/lab.sh group-restore
 
 test-postgres:
-	go test -race -count=1 -tags=postgres ./internal/transform
+	go test -race -count=1 -tags=postgres ./internal/transform ./internal/refresh
+
+.PHONY: scale m2-group-live
+scale:
+	@bash tools/lab.sh scale
+
+m2-group-live:
+	@bash tools/lab.sh longhorn

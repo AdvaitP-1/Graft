@@ -4,11 +4,25 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 lab=${1:-m1}
 programs=(manager)
+disk=32
+pool=small
+size=0
+limit=10m
 case "$lab" in
     m1) ;;
     m2) programs+=(graft-import graft-refresh) ;;
     group-restore) programs=(graft-group) ;;
-    *) echo "Expected m1, m2 or group-restore" >&2; exit 1 ;;
+    longhorn) programs=(graft-group); disk=40; limit=20m ;;
+    scale)
+        programs+=(scale)
+        size=${GRAFT_SCALE_GIB:-1}
+        case "$size" in
+            1) ;;
+            10|50) disk=112; pool=large; limit=60m ;;
+            *) echo "GRAFT_SCALE_GIB must be 1, 10 or 50" >&2; exit 1 ;;
+        esac
+        ;;
+    *) echo "Expected m1, m2, group-restore, longhorn or scale" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
     arm64|aarch64) arch=arm64 ;;
@@ -31,20 +45,24 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 for program in "${programs[@]}"; do
-    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$work/$program" "./cmd/$program"
+    package="./cmd/$program"
+    if [[ $program == scale ]]; then package=./tools/scale; fi
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$work/$program" "$package"
 done
-limactl create --tty=false --plain --cpus=4 --memory=8 --disk=32 \
+limactl create --tty=false --plain --cpus=4 --memory=8 --disk="$disk" \
     --name="$vm" template:ubuntu-24.04 >&2
 created=true
 limactl start --tty=false "$vm" >&2
 guest=(limactl shell --workdir=/tmp "$vm")
-"${guest[@]}" sudo bash -se -- "$vm" <tools/m0/setup.sh
-"${guest[@]}" sudo kubectl create -f - <tools/m0/classes.yaml
+"${guest[@]}" sudo bash -se -- "$vm" "$pool" <tools/m0/setup.sh
+if [[ $lab != longhorn ]]; then
+    "${guest[@]}" sudo kubectl create -f - <tools/m0/classes.yaml
+fi
 "${guest[@]}" sudo mkdir graft-lab
-COPYFILE_DISABLE=1 tar -cf - config examples tools/m1 tools/m2 tools/group-restore -C "$work" "${programs[@]}" |
+COPYFILE_DISABLE=1 tar -cf - config examples tools -C "$work" "${programs[@]}" |
     "${guest[@]}" sudo tar --exclude='._*' --no-same-owner -xf - -C graft-lab
 if [[ $lab == group-restore ]]; then
     "${guest[@]}" sudo timeout 10m bash -ec 'cd graft-lab; bash tools/group-restore/install.sh; bash tools/group-restore/check.sh'
 else
-    "${guest[@]}" sudo timeout 10m bash "graft-lab/tools/$lab/run.sh"
+    "${guest[@]}" sudo timeout "$limit" env GRAFT_SCALE_GIB="$size" bash "graft-lab/tools/$lab/run.sh"
 fi

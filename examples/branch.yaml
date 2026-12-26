@@ -1,0 +1,8 @@
+apiVersion: graft.dev/v1alpha1
+kind: DatabaseBranch
+metadata:
+  name: pr-412
+  namespace: graft-preview
+spec:
+  templateRef: main-pg
+  ttl: 2h

@@ -1,0 +1,22 @@
+cliVersion: 4.16.0
+domain: graft.dev
+layout:
+- go.kubebuilder.io/v4
+projectName: graft
+repo: github.com/AdvaitP-1/Graft
+resources:
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: graft.dev
+  kind: DatabaseTemplate
+  path: github.com/AdvaitP-1/Graft/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: graft.dev
+  kind: DatabaseBranch
+  path: github.com/AdvaitP-1/Graft/api/v1alpha1
+  version: v1alpha1
+version: "3"

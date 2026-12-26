@@ -1,8 +1,24 @@
-.PHONY: test m0
+CONTROLLER_GEN := go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.22.0
+SETUP_ENVTEST := go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3
+ENVTEST_K8S_VERSION ?= 1.36.2
+
+.PHONY: test envtest generate manifests m0
 
 test:
 	go vet ./...
 	go test -race -count=1 ./...
 
+envtest:
+	@assets="$$($(SETUP_ENVTEST) use -p path $(ENVTEST_K8S_VERSION))" && \
+		KUBEBUILDER_ASSETS="$$assets" go test -race -count=1 -tags=envtest ./api/...
+
+generate:
+	$(CONTROLLER_GEN) object paths=./api/...
+
+manifests:
+	$(CONTROLLER_GEN) crd paths=./api/... output:crd:dir=config/crd/bases
+
 m0:
 	@bash tools/m0/lab.sh
+
+-include tools/m1/Makefile.mk

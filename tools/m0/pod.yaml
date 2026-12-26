@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: %[1]s
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: postgres
+      image: %[2]s
+      imagePullPolicy: IfNotPresent
+      args: ["-c", "listen_addresses=127.0.0.1"]
+      env:
+        - name: POSTGRES_INITDB_ARGS
+          value: --auth-host=scram-sha-256
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: fixture
+              key: password
+      volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: %[1]s

@@ -1,0 +1,19 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: graft-zfs
+provisioner: zfs.csi.openebs.io
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  poolname: graft
+  fstype: zfs
+  compression: "off"
+  recordsize: 8k
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: graft-zfs
+driver: zfs.csi.openebs.io
+deletionPolicy: Delete

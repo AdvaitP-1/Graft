@@ -31,7 +31,8 @@ func Import(ctx context.Context, source, destination *pgx.Conn, rules, schema []
 			return errors.New("cannot lock approved table")
 		}
 	}
-	if err := p.validateCatalog(ctx, read); err != nil {
+	original, err := p.inspect(ctx, read)
+	if err != nil {
 		return err
 	}
 
@@ -40,7 +41,7 @@ func Import(ctx context.Context, source, destination *pgx.Conn, rules, schema []
 		return errors.New("cannot start destination transaction")
 	}
 	defer write.Rollback(ctx)
-	if err := (policy{}).validateCatalog(ctx, write); err != nil {
+	if _, err := (policy{}).inspect(ctx, write); err != nil {
 		return errors.New("destination must be empty")
 	}
 	if _, err := write.Exec(ctx, string(schema)); err != nil {
@@ -49,29 +50,25 @@ func Import(ctx context.Context, source, destination *pgx.Conn, rules, schema []
 	if _, err := write.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
 		return errors.New("cannot configure destination search path")
 	}
-	if err := p.validateCatalog(ctx, write); err != nil {
+	target, err := p.inspect(ctx, write)
+	if err != nil {
 		return errors.New("destination does not match policy")
 	}
+	if !target.covers(original) {
+		return errors.New("destination missing required constraint or sequence")
+	}
 
-	required, err := constraints(ctx, read)
-	if err != nil {
-		return errors.New("cannot inspect source constraints")
-	}
-	actual, err := constraints(ctx, write)
-	if err != nil {
-		return errors.New("cannot inspect destination constraints")
-	}
-	for key := range required {
-		if !actual[key] {
-			return errors.New("destination missing required constraint")
-		}
-	}
 	var key [32]byte
 	rand.Read(key[:])
 	mac := newMAC(key[:])
 	for _, t := range p.Tables {
 		if err := t.copy(ctx, read, write, mac); err != nil {
 			return errors.New("copy or constraint validation failed")
+		}
+	}
+	for _, seq := range target.sequences {
+		if err := seq.reset(ctx, write); err != nil {
+			return errors.New("cannot reset destination sequences")
 		}
 	}
 	if err := read.Commit(ctx); err != nil {
@@ -100,7 +97,21 @@ func (t table) copy(ctx context.Context, read, write pgx.Tx, mac hash.Hash) erro
 	quoted := make([]string, len(t.Columns))
 	for i, c := range t.Columns {
 		names[i] = c.Name
-		quoted[i] = pgx.Identifier{c.Name}.Sanitize()
+		id := pgx.Identifier{c.Name}.Sanitize()
+		switch c.Action {
+		case "constant":
+			// Cast against the exact approved destination type before reading rows.
+			var value string
+			if err := write.QueryRow(ctx, "SELECT ($1::text::"+c.Type+")::text", *c.Value).Scan(&value); err != nil {
+				return err
+			}
+			t.Columns[i].Value = &value
+			quoted[i] = "CASE WHEN " + id + " IS NOT NULL THEN true END"
+		case "nullify":
+			quoted[i] = "NULL::boolean"
+		default:
+			quoted[i] = id
+		}
 	}
 	query := "SELECT " + strings.Join(quoted, ", ") + " FROM ONLY " + tableName.Sanitize()
 	rows, err := read.Query(ctx, query)

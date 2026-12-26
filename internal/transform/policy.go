@@ -30,6 +30,9 @@ type column struct {
 	Value  *string `json:"value,omitempty"`
 }
 
+// Type names must match PostgreSQL format_type exactly, including modifiers.
+var supportedType = regexp.MustCompile(`^(smallint|integer|bigint|boolean|text|uuid|jsonb|date|numeric(\([0-9]{1,4},-?[0-9]{1,4}\))?|timestamp(\([0-6]\))? (with|without) time zone)(\[\])?$`)
+
 var domainName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,63}$`)
 
 func parsePolicy(data []byte) (policy, error) {
@@ -60,18 +63,18 @@ func identifier(s string) bool {
 }
 
 func (c column) valid() bool {
-	if c.Type != "integer" && c.Type != "text" {
+	if !supportedType.MatchString(c.Type) {
 		return false
 	}
 	switch c.Action {
 	case "keep":
-		return c.Type == "integer" && c.Value == nil && c.Domain == ""
+		return (c.Type == "smallint" || c.Type == "integer" || c.Type == "bigint" || c.Type == "boolean") && c.Value == nil && c.Domain == ""
 	case "nullify":
 		return c.Value == nil && c.Domain == ""
 	case "constant":
-		return c.Type == "text" && c.Value != nil && !strings.ContainsRune(*c.Value, 0) && c.Domain == ""
+		return c.Value != nil && !strings.ContainsRune(*c.Value, 0) && c.Domain == ""
 	case "hmac":
-		return c.Type == "text" && c.Value == nil && domainName.MatchString(c.Domain)
+		return (c.Type == "text" || c.Type == "uuid") && c.Value == nil && domainName.MatchString(c.Domain)
 	default:
 		return false
 	}
@@ -87,19 +90,15 @@ func (t table) mask(row []any, mac hash.Hash) error {
 		}
 		switch c.Action {
 		case "keep":
-			if _, ok := row[i].(int32); !ok {
-				return errors.New("expected integer")
+			if !c.matches(row[i]) {
+				return errors.New("unexpected scalar type")
 			}
 		case "hmac":
-			value, ok := row[i].(string)
-			if !ok {
-				return errors.New("expected text")
+			value, err := c.pseudonym(mac, row[i])
+			if err != nil {
+				return err
 			}
-			mac.Reset()
-			mac.Write([]byte(c.Domain))
-			mac.Write([]byte{0})
-			mac.Write([]byte(value))
-			row[i] = hex.EncodeToString(mac.Sum(nil))
+			row[i] = value
 		case "nullify":
 			row[i] = nil
 		case "constant":
@@ -109,6 +108,48 @@ func (t table) mask(row []any, mac hash.Hash) error {
 		}
 	}
 	return nil
+}
+
+func (c column) matches(value any) bool {
+	switch value.(type) {
+	case int16:
+		return c.Type == "smallint"
+	case int32:
+		return c.Type == "integer"
+	case int64:
+		return c.Type == "bigint"
+	case bool:
+		return c.Type == "boolean"
+	}
+	return false
+}
+
+func (c column) pseudonym(mac hash.Hash, value any) (any, error) {
+	mac.Reset()
+	mac.Write([]byte(c.Domain))
+	mac.Write([]byte{0})
+	switch c.Type {
+	case "text":
+		s, ok := value.(string)
+		if !ok {
+			return nil, errors.New("expected text")
+		}
+		mac.Write([]byte(s))
+		return hex.EncodeToString(mac.Sum(nil)), nil
+	case "uuid":
+		id, ok := value.([16]byte)
+		if !ok {
+			return nil, errors.New("expected UUID")
+		}
+		mac.Write([]byte{0})
+		mac.Write(id[:])
+		// Use the custom UUIDv8 layout with RFC variant bits.
+		masked := [16]byte(mac.Sum(nil)[:16])
+		masked[6] = masked[6]&0x0f | 0x80
+		masked[8] = masked[8]&0x3f | 0x80
+		return masked, nil
+	}
+	return nil, errors.New("unsupported pseudonym type")
 }
 
 func newMAC(key []byte) hash.Hash {

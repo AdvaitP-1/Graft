@@ -102,3 +102,40 @@ func FuzzPolicy(f *testing.F) {
 		}
 	})
 }
+
+func TestUUIDMapping(t *testing.T) {
+	id := [16]byte{1, 2, 3}
+	transform := func(key, domain string) [16]byte {
+		t.Helper()
+		c := column{Type: "uuid", Action: "hmac", Domain: domain}
+		result, err := c.pseudonym(newMAC([]byte(key)), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.([16]byte)
+	}
+	masked := transform("key", "owner")
+	if masked == id || masked[6]>>4 != 8 || masked[8]>>6 != 2 {
+		t.Fatal("expected a pseudonymous UUIDv8")
+	}
+	if masked != transform("key", "owner") || masked == transform("fresh", "owner") || masked == transform("key", "customer") {
+		t.Fatal("incorrect refresh or domain mapping")
+	}
+}
+
+func TestTypedRules(t *testing.T) {
+	value := "{}"
+	for _, typ := range []string{"jsonb", "text[]", "integer[]", "uuid[]", "jsonb[]", "numeric(8,2)[]", "date", "timestamp with time zone"} {
+		if (column{Type: typ, Action: "keep"}).valid() || (column{Type: typ, Action: "hmac", Domain: "x"}).valid() {
+			t.Errorf("allowed retention or hashing of %q", typ)
+		}
+		if !(column{Type: typ, Action: "nullify"}).valid() || !(column{Type: typ, Action: "constant", Value: &value}).valid() {
+			t.Errorf("rejected replacement rule for %q", typ)
+		}
+	}
+	for _, typ := range []string{"json", "text[][]", "decimal", "timestamp(7) with time zone", "numeric(2,2))", "text); SELECT 1 --", "pg_catalog.text"} {
+		if (column{Type: typ, Action: "constant", Value: &value}).valid() {
+			t.Errorf("accepted unsupported type %q", typ)
+		}
+	}
+}

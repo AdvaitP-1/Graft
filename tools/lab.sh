@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+lab=${1:-m1}
+programs=(manager)
+case "$lab" in
+    m1) ;;
+    m2) programs+=(graft-import graft-refresh) ;;
+    group-restore) programs=(graft-group) ;;
+    *) echo "Expected m1, m2 or group-restore" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+    arm64|aarch64) arch=arm64 ;;
+    x86_64) arch=amd64 ;;
+    *) echo "Demo requires arm64 or amd64" >&2; exit 1 ;;
+esac
+command -v limactl >/dev/null || { echo "Install Lima 2.x to run the demo" >&2; exit 1; }
+work=$(mktemp -d)
+# Reuse M0's guarded Linux installer. It accepts only newly created graft-m0-* guests.
+vm="graft-m0-$lab-$(basename "$work" | tr -dc '[:alnum:]' | tr '[:upper:]' '[:lower:]')"
+created=false
+cleanup() {
+    for program in "${programs[@]}"; do
+        if [[ -f "$work/$program" ]]; then rm "$work/$program"; fi
+    done
+    rmdir "$work"
+    if "$created"; then limactl delete --force "$vm" >&2; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+for program in "${programs[@]}"; do
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$work/$program" "./cmd/$program"
+done
+limactl create --tty=false --plain --cpus=4 --memory=8 --disk=32 \
+    --name="$vm" template:ubuntu-24.04 >&2
+created=true
+limactl start --tty=false "$vm" >&2
+guest=(limactl shell --workdir=/tmp "$vm")
+"${guest[@]}" sudo bash -se -- "$vm" <tools/m0/setup.sh
+"${guest[@]}" sudo kubectl create -f - <tools/m0/classes.yaml
+"${guest[@]}" sudo mkdir graft-lab
+COPYFILE_DISABLE=1 tar -cf - config examples tools/m1 tools/m2 tools/group-restore -C "$work" "${programs[@]}" |
+    "${guest[@]}" sudo tar --exclude='._*' --no-same-owner -xf - -C graft-lab
+if [[ $lab == group-restore ]]; then
+    "${guest[@]}" sudo timeout 10m bash -ec 'cd graft-lab; bash tools/group-restore/install.sh; bash tools/group-restore/check.sh'
+else
+    "${guest[@]}" sudo timeout 10m bash "graft-lab/tools/$lab/run.sh"
+fi

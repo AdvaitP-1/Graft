@@ -2,7 +2,7 @@
 
 Graft gives a pull request its own writable PostgreSQL database on Kubernetes. A small operator restores a copy-on-write volume from an approved snapshot, provisions a branch login and deletes the database when its lifetime ends.
 
-**M1 is a single-node pilot for trusted developers using synthetic data.** The demo uses PostgreSQL 18, K3s and OpenEBS ZFS LocalPV. Do not use production snapshots or credentials.
+**Graft is a single-node pilot for trusted developers using synthetic data.** The demo uses PostgreSQL 18, K3s and OpenEBS ZFS LocalPV. Do not use production snapshots or credentials.
 
 ## Run the demo
 
@@ -15,6 +15,14 @@ Use Go 1.26, Make, Bash and Lima 2.x with hardware virtualization. The tested ho
 The runner builds the manager and creates a disposable Linux VM without host mounts. It uses the guest's kubeconfig and a file-backed ZFS pool inside that VM. It removes the VM on exit, including handled failures.
 
 Watch two branches start from the same snapshot. The demo drops a table in one branch, checks the sibling, restarts PostgreSQL and verifies that the change persisted. It also checks network isolation, failed provisioning, manager recovery, TTL expiry and the final ZFS inventory. The ten-second target measures branch creation through readiness with the image already present. VM setup and seeding are separate.
+
+## Refresh a masked template
+
+Run `make m2` to exercise the [managed template workflow](tools/m2/README.md). It reads a synthetic source over TLS, masks rows in memory and writes a new PostgreSQL database on independent storage. The operator publishes a generation only after a test restore, integrity checks and an authenticated branch login. Existing branches keep their original data through a refresh.
+
+The [masking policy](tools/m2/policy.json) explicitly lists every supported column. The lab tests schema drift, an interrupted import, a physical marker scan, competing publishers, revocation and reclamation. Only integer and text columns on plain public tables are in scope. Review the [trust and scale limits](tools/m2/README.md#trust-and-scale-limits) before evaluating a larger dataset.
+
+The optional [group restore lab](docs/group-restore.md) uses a separate guest and CSI driver. Single-volume branches require no group snapshot APIs.
 
 ## Request a branch
 
@@ -36,6 +44,9 @@ Read the [operator guide](tools/m1/README.md) for the client Secret, TLS configu
 | `make test` | Go vet and race-enabled unit tests without a cluster |
 | `make envtest` | CRD defaults, validation and status behavior on a local API server and etcd |
 | `make generate manifests` | Regenerates Go deep copies and CRDs for review |
+| `make test-postgres` | Importer integration with local `initdb` and `pg_ctl` on PATH |
+| `make m2` | Refresh and revoke managed snapshots in a fresh VM |
+| `make m2-group` | Optional CSI group capture, partial rollback and split WAL restore |
 | `make demo` | Real PostgreSQL, networking, reconciliation and storage cleanup in a fresh VM |
 | `make m0 > m0.json` | Standalone [storage feasibility probe](tools/m0/README.md) with block usage and timing data |
 

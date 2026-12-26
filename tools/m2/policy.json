@@ -1,0 +1,20 @@
+{
+  "tables": [
+    {
+      "name": "customers",
+      "columns": [
+        {"name": "id", "type": "integer", "action": "keep"},
+        {"name": "name", "type": "text", "action": "hmac", "domain": "customer"},
+        {"name": "note", "type": "text", "action": "nullify"},
+        {"name": "region", "type": "text", "action": "constant", "value": "redacted"}
+      ]
+    },
+    {
+      "name": "preferences",
+      "columns": [
+        {"name": "customer_id", "type": "integer", "action": "keep"},
+        {"name": "owner_name", "type": "text", "action": "hmac", "domain": "customer"}
+      ]
+    }
+  ]
+}

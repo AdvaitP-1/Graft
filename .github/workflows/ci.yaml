@@ -27,3 +27,11 @@ jobs:
       - run: make test
       - run: make envtest
       - run: make envtest ENVTEST_K8S_VERSION=1.37.0
+      - name: Check the lab scripts
+        run: |
+          shellcheck -x tools/lab.sh tools/{m1,m2,group-restore}/*.sh
+          shellcheck -s sh internal/refresh/database.sh
+      - name: Run the PostgreSQL importer against local databases
+        run: |
+          export PATH="$(pg_config --bindir):$PATH"
+          make test-postgres

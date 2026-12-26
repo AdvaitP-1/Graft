@@ -22,3 +22,13 @@ m0:
 	@bash tools/m0/lab.sh
 
 -include tools/m1/Makefile.mk
+
+.PHONY: m2 m2-group test-postgres
+m2:
+	@bash tools/lab.sh m2
+
+m2-group:
+	@bash tools/lab.sh group-restore
+
+test-postgres:
+	go test -race -count=1 -tags=postgres ./internal/transform

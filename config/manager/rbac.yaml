@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: graft-manager
+  namespace: graft-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: graft-manager
+  namespace: graft-preview
+rules:
+  - apiGroups: [graft.dev]
+    resources: [databasebranches]
+    verbs: [get, list, watch, patch, delete]
+  - apiGroups: [graft.dev]
+    resources: [databasebranches/status, databasebranches/finalizers]
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager
+  namespace: graft-preview
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: graft-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: graft-manager
+  namespace: graft-db
+rules:
+  - apiGroups: [graft.dev]
+    resources: [databasetemplates]
+    verbs: [get]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims, pods, services, secrets]
+    verbs: [get, create, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager
+  namespace: graft-db
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: graft-manager

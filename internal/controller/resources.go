@@ -1,0 +1,225 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+
+	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
+	"github.com/AdvaitP-1/Graft/internal/postgres"
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
+	corev1 "k8s.io/api/core/v1"
+	networking "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	ownerLabel  = "graft.dev/branch-uid"
+	clientLabel = "graft.dev/client"
+	port        = 5432
+)
+
+var errConflict = errors.New("branch resource conflict")
+
+func resourceName(b *graft.DatabaseBranch) string { return "graft-" + string(b.UID) }
+func endpoint(name, namespace string) string      { return name + "." + namespace + ".svc" }
+
+func metadata(b *graft.DatabaseBranch, namespace string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{Name: resourceName(b), Namespace: namespace, Labels: map[string]string{ownerLabel: string(b.UID)}}
+}
+
+// Create missing children, but never replace a live volume or adopt a different resource.
+func (r *Reconciler) ensure(ctx context.Context, want, current client.Object, required bool) error {
+	key := client.ObjectKeyFromObject(want)
+	err := r.Get(ctx, key, current)
+	if apierrors.IsNotFound(err) {
+		if required {
+			return fmt.Errorf("%w: missing %T %s", errConflict, want, key)
+		}
+		return r.Create(ctx, want)
+	}
+	if err != nil {
+		return err
+	}
+	if current.GetLabels()[ownerLabel] != want.GetLabels()[ownerLabel] || !current.GetDeletionTimestamp().IsZero() || !matches(want, current) {
+		return fmt.Errorf("%w: unexpected or terminating %T %s", errConflict, want, key)
+	}
+	return nil
+}
+
+func matches(want, current client.Object) bool {
+	switch w := want.(type) {
+	case *networking.NetworkPolicy:
+		return equality.Semantic.DeepEqual(w.Spec, current.(*networking.NetworkPolicy).Spec)
+	case *corev1.PersistentVolumeClaim:
+		actual := current.(*corev1.PersistentVolumeClaim).Spec
+		return equality.Semantic.DeepEqual(w.Spec.DataSource, actual.DataSource) && equality.Semantic.DeepEqual(w.Spec.StorageClassName, actual.StorageClassName)
+	case *corev1.Service:
+		actual := current.(*corev1.Service).Spec
+		return (actual.Type == "" || actual.Type == corev1.ServiceTypeClusterIP) && maps.Equal(w.Spec.Selector, actual.Selector) && equality.Semantic.DeepDerivative(w.Spec.Ports, actual.Ports)
+	case *corev1.Pod:
+		actual := current.(*corev1.Pod).Spec
+		return len(actual.Containers) == 1 && actual.Containers[0].Image == w.Spec.Containers[0].Image &&
+			equality.Semantic.DeepDerivative(w.Spec.Volumes, actual.Volumes) &&
+			equality.Semantic.DeepEqual(w.Spec.Containers[0].Command, actual.Containers[0].Command)
+	default:
+		return false
+	}
+}
+
+func (r *Reconciler) provision(ctx context.Context, b *graft.DatabaseBranch, t *graft.DatabaseTemplate, snap *snapshotv1.VolumeSnapshot) (bool, error) {
+	ns := r.RuntimeNamespace
+	if err := r.ensure(ctx, networkPolicy(b, ns), &networking.NetworkPolicy{}, false); err != nil {
+		return false, err
+	}
+	server, err := r.serverSecret(ctx, b)
+	if err != nil {
+		return false, err
+	}
+	claim := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metadata(b, ns),
+		Spec: corev1.PersistentVolumeClaimSpec{
+			StorageClassName: &t.Spec.StorageClassName,
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceStorage: snap.Status.RestoreSize.DeepCopy(),
+			}},
+			DataSource: &corev1.TypedLocalObjectReference{
+				APIGroup: new("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: snap.Name,
+			},
+		},
+	}
+	if err := r.ensure(ctx, claim, &corev1.PersistentVolumeClaim{}, b.Status.SecretName != ""); err != nil {
+		return false, err
+	}
+	svc := &corev1.Service{ObjectMeta: metadata(b, ns), Spec: corev1.ServiceSpec{
+		Selector: map[string]string{ownerLabel: string(b.UID)},
+		Ports:    []corev1.ServicePort{{Name: "postgres", Port: port, TargetPort: intstr.FromInt32(port)}},
+	}}
+	if err := r.ensure(ctx, svc, &corev1.Service{}, false); err != nil {
+		return false, err
+	}
+	var pod corev1.Pod
+	if err := r.ensure(ctx, databasePod(b, ns), &pod, false); err != nil {
+		return false, err
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+			return true, r.publish(ctx, b, server)
+		}
+	}
+	return false, nil
+}
+
+func (r *Reconciler) serverSecret(ctx context.Context, b *graft.DatabaseBranch) (*corev1.Secret, error) {
+	s := &corev1.Secret{}
+	key := client.ObjectKey{Name: resourceName(b), Namespace: r.RuntimeNamespace}
+	err := r.Get(ctx, key, s)
+	if apierrors.IsNotFound(err) {
+		if b.Status.SecretName != "" {
+			return nil, fmt.Errorf("%w: missing server identity", errConflict)
+		}
+		s.ObjectMeta = metadata(b, r.RuntimeNamespace)
+		s.Immutable = new(true)
+		data, err := postgres.NewCredentials(endpoint(key.Name, key.Namespace))
+		if err != nil {
+			return nil, err
+		}
+		s.Data = data
+		return s, r.Create(ctx, s)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.Labels[ownerLabel] != string(b.UID) || !s.DeletionTimestamp.IsZero() || s.Immutable == nil || !*s.Immutable {
+		return nil, fmt.Errorf("%w: unexpected server secret", errConflict)
+	}
+	return s, nil
+}
+
+func (r *Reconciler) publish(ctx context.Context, b *graft.DatabaseBranch, server *corev1.Secret) error {
+	s := &corev1.Secret{ObjectMeta: metadata(b, b.Namespace), Immutable: new(true)}
+	s.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(b, graft.GroupVersion.WithKind("DatabaseBranch"))}
+	s.Data = make(map[string][]byte)
+	for _, key := range []string{"host", "port", "database", "username", "password", "ca.crt"} {
+		if len(server.Data[key]) == 0 {
+			return fmt.Errorf("%w: missing credential field %s", errConflict, key)
+		}
+		s.Data[key] = server.Data[key]
+	}
+	var existing corev1.Secret
+	err := r.Get(ctx, client.ObjectKeyFromObject(s), &existing)
+	if apierrors.IsNotFound(err) {
+		return r.Create(ctx, s)
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(&existing, b) || existing.Labels[ownerLabel] != string(b.UID) ||
+		existing.Immutable == nil || !*existing.Immutable || !existing.DeletionTimestamp.IsZero() ||
+		!maps.EqualFunc(existing.Data, s.Data, bytes.Equal) {
+		return fmt.Errorf("%w: unexpected client secret", errConflict)
+	}
+	return nil
+}
+
+func networkPolicy(b *graft.DatabaseBranch, namespace string) *networking.NetworkPolicy {
+	return &networking.NetworkPolicy{ObjectMeta: metadata(b, namespace), Spec: networking.NetworkPolicySpec{
+		PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{ownerLabel: string(b.UID)}},
+		PolicyTypes: []networking.PolicyType{networking.PolicyTypeIngress, networking.PolicyTypeEgress},
+		Ingress: []networking.NetworkPolicyIngressRule{{
+			From: []networking.NetworkPolicyPeer{{
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{corev1.LabelMetadataName: b.Namespace}},
+				PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{clientLabel: string(b.UID)}},
+			}},
+			Ports: []networking.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(port))}},
+		}},
+	}}
+}
+
+func databasePod(b *graft.DatabaseBranch, ns string) *corev1.Pod {
+	const uid int64 = 999
+	name := resourceName(b)
+	return &corev1.Pod{ObjectMeta: metadata(b, ns), Spec: corev1.PodSpec{
+		AutomountServiceAccountToken: new(false),
+		SecurityContext: &corev1.PodSecurityContext{
+			RunAsNonRoot: new(true), RunAsUser: new(uid), RunAsGroup: new(uid), FSGroup: new(uid),
+			FSGroupChangePolicy: new(corev1.FSGroupChangeOnRootMismatch),
+			SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		Containers: []corev1.Container{{
+			Name: "postgres", Image: postgres.Image, ImagePullPolicy: corev1.PullIfNotPresent,
+			Command: []string{"/bin/sh", "-ec", postgres.StartScript},
+			Env:     []corev1.EnvVar{{Name: "PGDATA", Value: "/var/lib/postgresql/18/docker"}},
+			SecurityContext: &corev1.SecurityContext{
+				ReadOnlyRootFilesystem: new(true), AllowPrivilegeEscalation: new(false),
+				Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			},
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("256Mi")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("1Gi")},
+			},
+			ReadinessProbe: &corev1.Probe{
+				ProbeHandler:  corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/sh", "-ec", postgres.ReadinessScript}}},
+				PeriodSeconds: 2, TimeoutSeconds: 2, FailureThreshold: 2,
+			},
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "data", MountPath: "/var/lib/postgresql"},
+				{Name: "identity", MountPath: "/run/graft/credentials", ReadOnly: true},
+				{Name: "work", MountPath: "/run/graft/work"},
+			},
+		}},
+		Volumes: []corev1.Volume{
+			{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: name}}},
+			{Name: "identity", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: name, DefaultMode: new(int32(0440))}}},
+			{Name: "work", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+		},
+	}}
+}

@@ -35,8 +35,11 @@ type Runner struct {
 
 type build struct {
 	Runner
-	template *graft.DatabaseTemplate
-	name     string
+	template             *graft.DatabaseTemplate
+	name                 string
+	baseUID, restoreUID  string
+	importUID, verifyUID string
+	snapshotUID          string
 }
 
 func (r Runner) template(ctx context.Context) (*graft.DatabaseTemplate, error) {
@@ -48,14 +51,6 @@ func (r Runner) template(ctx context.Context) (*graft.DatabaseTemplate, error) {
 		return nil, errors.New("expected a live managed PostgreSQL template")
 	}
 	return &t, nil
-}
-
-func (r Runner) Revoke(ctx context.Context, uid string) error {
-	t, err := r.template(ctx)
-	if err != nil {
-		return err
-	}
-	return publication.Revoke(ctx, r.Client, t, uid)
 }
 
 func (r Runner) Run(ctx context.Context) (err error) {
@@ -72,16 +67,18 @@ func (r Runner) Run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, buildLimit)
 	defer cancel()
 	b := build{Runner: r, template: t, name: "graft-gen-" + string(uuid.NewUUID())}
-	if err = r.Create(ctx, b.claim(nil)); err != nil {
+	base := b.claim(nil)
+	if err = r.Create(ctx, base); err != nil {
 		return fmt.Errorf("allocate clean volume: %w", err)
 	}
+	b.baseUID = string(base.UID)
 	uncertain := false
 	defer func() {
 		// After an ambiguous API response only a later, independent read may authorize cleanup.
 		if err != nil && !uncertain {
 			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 			defer stop()
-			err = errors.Join(err, b.destroy(cleanup, ""))
+			err = errors.Join(err, b.destroy(cleanup))
 		}
 	}()
 	if err = b.runPod(ctx, false); err != nil {
@@ -91,13 +88,15 @@ func (r Runner) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
-	if err = r.Create(ctx, b.claim(snap)); err != nil {
+	restored := b.claim(snap)
+	if err = r.Create(ctx, restored); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	b.restoreUID = string(restored.UID)
 	if err = b.runPod(ctx, true); err != nil {
 		return fmt.Errorf("verify: %w", err)
 	}
-	if err = b.remove(ctx, &core.PersistentVolumeClaim{}, true, ""); err != nil {
+	if err = b.remove(ctx, &core.PersistentVolumeClaim{}, true, b.restoreUID); err != nil {
 		return err
 	}
 	err = publication.Publish(ctx, r.Client, t, snap, time.Now().Add(r.FreshFor))
@@ -105,10 +104,15 @@ func (r Runner) Run(ctx context.Context) (err error) {
 	return err
 }
 
-func (b build) runPod(ctx context.Context, check bool) error {
+func (b *build) runPod(ctx context.Context, check bool) error {
 	pod := b.pod(check)
 	if err := b.Create(ctx, pod); err != nil {
 		return err
+	}
+	if check {
+		b.verifyUID = string(pod.UID)
+	} else {
+		b.importUID = string(pod.UID)
 	}
 	err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
 		var current core.Pod
@@ -129,11 +133,12 @@ func (b build) runPod(ctx context.Context, check bool) error {
 	return b.remove(ctx, &core.Pod{}, check, string(pod.UID))
 }
 
-func (b build) capture(ctx context.Context) (*snapshot.VolumeSnapshot, error) {
+func (b *build) capture(ctx context.Context) (*snapshot.VolumeSnapshot, error) {
 	snap := b.snapshot()
 	if err := b.Create(ctx, snap); err != nil {
 		return nil, err
 	}
+	b.snapshotUID = string(snap.UID)
 	var ready snapshot.VolumeSnapshot
 	err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
 		var current snapshot.VolumeSnapshot

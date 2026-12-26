@@ -15,6 +15,27 @@
         {"name": "customer_id", "type": "integer", "action": "keep"},
         {"name": "owner_name", "type": "text", "action": "hmac", "domain": "customer"}
       ]
+    },
+    {
+      "name": "accounts",
+      "columns": [
+        {"name": "id", "type": "bigint", "action": "keep"},
+        {"name": "external_id", "type": "uuid", "action": "hmac", "domain": "account"},
+        {"name": "balance", "type": "numeric(12,2)", "action": "constant", "value": "0.00"},
+        {"name": "opened", "type": "date", "action": "nullify"},
+        {"name": "updated", "type": "timestamp with time zone", "action": "constant", "value": "2000-01-01 00:00:00+00"},
+        {"name": "details", "type": "jsonb", "action": "constant", "value": "{}"},
+        {"name": "tags", "type": "text[]", "action": "constant", "value": "{redacted}"},
+        {"name": "active", "type": "boolean", "action": "keep"}
+      ]
+    },
+    {
+      "name": "payments",
+      "columns": [
+        {"name": "id", "type": "integer", "action": "keep"},
+        {"name": "account_id", "type": "bigint", "action": "keep"},
+        {"name": "ref", "type": "uuid", "action": "hmac", "domain": "account"}
+      ]
     }
   ]
 }

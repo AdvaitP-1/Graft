@@ -170,3 +170,35 @@ func TestSweepPreservesLiveAndForeignClaims(t *testing.T) {
 		}
 	}
 }
+
+func TestSweepRefusesReplacedBase(t *testing.T) {
+	ctx := t.Context()
+	r := pilot(t, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if claims, ok := list.(*core.PersistentVolumeClaimList); ok {
+				claims.Items[0].UID = "original"
+			}
+			return nil
+		},
+	})
+	template, err := r.template(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := build{Runner: r, template: template, name: "graft-gen-reused"}
+	claim := b.claim(nil)
+	claim.UID = "replacement"
+	claim.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+	if err := r.Create(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Collect(ctx); err == nil {
+		t.Fatal("accepted a replaced claim")
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -62,6 +62,11 @@ PGDATABASE=$(cat /db/database)
 PGPASSWORD=$(cat /db/password)
 export PGHOST PGUSER PGDATABASE PGPASSWORD PGCONNECT_TIMEOUT=3
 export PGSSLMODE=verify-full PGSSLROOTCERT=/db/ca.crt PGREQUIREAUTH=scram-sha-256
+# Service routing can lag the local readiness probe.
+for attempt in 1 2 3 4 5; do
+    if pg_isready -q -t 2; then break; fi
+    sleep 1
+done
 exec psql -XqAtw -v ON_ERROR_STOP=1 <<'SQL'
 SELECT max(name) FILTER (WHERE id = 1)
 FROM customers
@@ -69,6 +74,11 @@ HAVING current_user = 'graft'
    AND (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid())
    AND count(*) = 10000 AND count(DISTINCT name) = 10000
    AND bool_and(name ~ '^[0-9a-f]{64}$' AND note IS NULL AND region = 'redacted')
+   AND EXISTS (
+       SELECT FROM accounts a JOIN payments p ON (a.id, a.external_id) = (p.account_id, p.ref)
+       WHERE a.id = 1 AND p.id = 1 AND a.active AND a.balance = 0 AND a.opened IS NULL
+         AND a.external_id <> 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+         AND a.updated = '2000-01-01 00:00:00+00' AND a.details = '{}' AND a.tags = ARRAY['redacted'])
    AND (SELECT count(*) FROM preferences p
         JOIN customers c ON p.customer_id = c.id AND p.owner_name = c.name) = 1000;
 SQL
@@ -77,7 +87,17 @@ CLIENT
 
 revoke() {
     local name=$1
+    if [[ $name == masked-a ]]; then
+        system scale deployment/graft-manager --replicas=0
+        system wait --for=delete pod -l app=graft-manager --timeout=60s
+    fi
     job "revoke-$name" --action=revoke --uid="$2"
+    assert_empty runtime get pod,service -l "graft.dev/branch-uid=${branches[$name]}"
+    if [[ $name == masked-a ]]; then
+        job retry-revoke --action=revoke --uid="$2"
+        system scale deployment/graft-manager --replicas=2
+        system rollout status deployment/graft-manager --timeout=90s
+    fi
     preview wait --for=delete "databasebranch/$name" --timeout=90s
     assert_branch_gone "${branches[$name]}"
     preview delete "pod/client-$name" --timeout=20s
@@ -165,7 +185,7 @@ check_pin masked-a "$first"
 [[ $(fingerprint masked-a) == "$before" ]] || fail 'first branch data changed'
 check_canary preview get databasebranches -o json
 check_canary runtime get databasetemplate masked-pg -o json
-check_canary system logs deployment/graft-manager
+check_canary system logs -l app=graft-manager --tail=-1
 runs=$(system get jobs -o name)
 while IFS= read -r run; do
     check_canary system logs "$run"

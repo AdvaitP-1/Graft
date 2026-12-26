@@ -26,6 +26,22 @@ func main() {
 	}
 }
 
+func validateAction(action, uid string) error {
+	switch action {
+	case "run", "collect":
+		if uid != "" {
+			return errors.New("snapshot UID is only valid for revocation")
+		}
+	case "revoke":
+		if uid == "" {
+			return errors.New("revocation requires a snapshot UID")
+		}
+	default:
+		return errors.New("unknown action")
+	}
+	return nil
+}
+
 func run(ctx context.Context) error {
 	var r refresh.Runner
 	action := flag.String("action", "run", "run, collect or revoke")
@@ -43,6 +59,9 @@ func run(ctx context.Context) error {
 	flag.Parse()
 	if flag.NArg() != 0 || r.Template.Name == "" || r.Template.Namespace == "" || r.PreviewNamespace == "" || r.PreviewNamespace == r.Template.Namespace {
 		return errors.New("a template and distinct namespaces are required")
+	}
+	if err := validateAction(*action, *uid); err != nil {
+		return err
 	}
 	var err error
 	r.Size, err = resource.ParseQuantity(*size)
@@ -69,9 +88,6 @@ func run(ctx context.Context) error {
 	case "collect":
 		return r.Collect(ctx)
 	case "revoke":
-		if *uid == "" {
-			return errors.New("revocation requires a snapshot UID")
-		}
 		return r.Revoke(ctx, *uid)
 	default:
 		return errors.New("unknown action")

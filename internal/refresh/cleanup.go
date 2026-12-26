@@ -38,16 +38,16 @@ func (b build) remove(ctx context.Context, obj client.Object, check bool, expect
 	})
 }
 
-func (b build) destroy(ctx context.Context, snapshotUID string) error {
+func (b build) destroy(ctx context.Context) error {
 	for _, item := range []struct {
 		object client.Object
 		check  bool
 		uid    string
 	}{
-		{&core.Pod{}, true, ""}, {&core.Pod{}, false, ""},
-		{&core.PersistentVolumeClaim{}, true, ""},
-		{&snapshot.VolumeSnapshot{}, false, snapshotUID},
-		{&core.PersistentVolumeClaim{}, false, ""},
+		{&core.Pod{}, true, b.verifyUID}, {&core.Pod{}, false, b.importUID},
+		{&core.PersistentVolumeClaim{}, true, b.restoreUID},
+		{&snapshot.VolumeSnapshot{}, false, b.snapshotUID},
+		{&core.PersistentVolumeClaim{}, false, b.baseUID},
 	} {
 		if err := b.remove(ctx, item.object, item.check, item.uid); err != nil {
 			return err
@@ -70,8 +70,8 @@ func (r Runner) Collect(ctx context.Context) error {
 		if pins[g.SnapshotUID] {
 			continue
 		}
-		b := build{Runner: r, template: t, name: g.SnapshotRef}
-		if err := b.destroy(ctx, g.SnapshotUID); err != nil {
+		b := build{Runner: r, template: t, name: g.SnapshotRef, snapshotUID: g.SnapshotUID}
+		if err := b.destroy(ctx); err != nil {
 			return err
 		}
 		if err := publication.Retire(ctx, r.Client, t, g.SnapshotUID, r.PreviewNamespace); err != nil {
@@ -115,8 +115,8 @@ func (r Runner) sweep(ctx context.Context, t *graft.DatabaseTemplate) error {
 		if current.UID != t.UID || current.ResourceVersion != t.ResourceVersion {
 			return errors.New("template changed during orphan sweep")
 		}
-		b := build{Runner: r, template: t, name: pvc.Name}
-		if err := b.destroy(ctx, ""); err != nil {
+		b := build{Runner: r, template: t, name: pvc.Name, baseUID: string(pvc.UID)}
+		if err := b.destroy(ctx); err != nil {
 			return err
 		}
 	}

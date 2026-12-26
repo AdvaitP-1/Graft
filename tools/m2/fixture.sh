@@ -75,8 +75,12 @@ source_sql "$schema
 INSERT INTO customers SELECT i, 'GRAFT_RAW_CANARY-' || i, 'GRAFT_RAW_CANARY-note', 'GRAFT_RAW_CANARY-region'
     FROM generate_series(1, 10000) AS i;
 INSERT INTO preferences SELECT id, name FROM customers WHERE id <= 1000;
+INSERT INTO accounts (external_id, balance, opened, updated, details, tags, active)
+    VALUES ('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 999.95, current_date, now(),
+            jsonb_build_object('token', 'GRAFT_RAW_CANARY'), ARRAY['GRAFT_RAW_CANARY'], true);
+INSERT INTO payments (account_id, ref) SELECT id, external_id FROM accounts;
 CREATE USER reader PASSWORD '$password';
-GRANT SELECT ON customers, preferences TO reader;"
+GRANT SELECT ON customers, preferences, accounts, payments TO reader;"
 printf 'postgresql://reader:%s@source.graft-ingest.svc:5432/postgres?sslmode=verify-full&sslrootcert=/input/ca.crt' "$password" |
     runtime create secret generic graft-source --from-file="$keys/ca.crt" --from-file=source.dsn=/dev/stdin
 unset password

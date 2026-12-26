@@ -6,10 +6,10 @@ Run `make m2` in the repository root. This creates a temporary Lima VM using the
 
 1. A branch referencing `masked-pg` waits for the first successful publication.
 2. A read-only account streams 10,000 customers and 1,000 preferences over verified TLS. The importer writes transformed rows to an independent, empty volume.
-3. PostgreSQL stops cleanly. The builder takes a snapshot and restores a temporary check volume. The verifier scans the restored files, including WAL, for a synthetic marker, checks database integrity and boots the same login and readiness scripts as the branch manager.
-4. A client queries a real branch over TLS. Joined names must match across tables, names must be unique, notes must be null and regions must be redacted.
+3. PostgreSQL stops cleanly. The builder takes a snapshot and restores a temporary check volume. The verifier scans restored files including WAL and checks decoded rows for synthetic markers, checks database integrity and boots the same login and readiness scripts as the branch manager.
+4. A client queries a real branch over TLS. Joined names must match across tables, names must be unique, notes must be null and regions must be redacted. The fixture also covers a composite UUID foreign key, an identity column, a serial column, dates, timestamps, numeric values, JSONB and arrays.
 5. An unexpected source column, a deliberate marker hit and an interrupted worker each leave the approved generation unchanged. Two simultaneous builders must produce exactly one winning status update. The older branch keeps its original snapshot and pseudonyms.
-6. The lab revokes both generations, waits for their branches to disappear and checks the Kubernetes, OpenEBS and ZFS inventories.
+6. The lab stops both managers, revokes the first generation twice, restarts the managers, revokes the second generation, waits for their branches to disappear and checks the Kubernetes, OpenEBS and ZFS inventories.
 
 The marker check is a regression test for known values. It cannot prove the absence of all sensitive data. Use only synthetic fixtures in this pilot.
 
@@ -23,18 +23,9 @@ The [CronJob](../../config/refresh/cronjob.yaml) runs at 02:00 UTC with overlap 
 | --- | --- |
 | Secret `graft-source` | A PostgreSQL URL in `source.dsn` with an explicit user and `sslmode=verify-full`. For a private CA include `ca.crt` and set `sslrootcert=/input/ca.crt`. |
 | ConfigMap `graft-rules` | Exact [column policy](policy.json) and [trusted destination DDL](schema.sql). Only the operator may supply these. |
-| Optional ConfigMap passed with `--checks` | A nonempty file named `canary` containing synthetic marker strings, one per line. Never use real secrets here. |
+| Optional ConfigMap passed with `--checks` | A nonempty file named `canary` containing up to 64 synthetic markers, one per line. Each marker must be 1 to 256 ASCII letters, digits, underscores, periods or hyphens. Never use real secrets here. |
 
-The trusted worker reads a single repeatable-read source snapshot. Define every public table and column, with parent tables first. Only plain persistent tables with integer and text columns are supported. The validator rejects unreviewed fields, views, sequences, triggers, large objects and unsupported types. Build the destination schema independently and recreate keys and constraints. The importer checks primary, unique and foreign key definitions. Other application semantics require review. User-provided SQL runs with destination administrator privileges.
-
-| Action | Allowed input | Result |
-| --- | --- | --- |
-| `keep` | integer | Preserves an explicitly approved identifier |
-| `hmac` | text | Produces 64 lowercase hexadecimal characters. Use the same domain for related keys. |
-| `constant` | text | Substitutes the configured string |
-| `nullify` | integer or text | Writes SQL NULL |
-
-All actions preserve existing nulls. Each refresh creates an independent random key. Join consistency depends on matching input representations and domains. A uniqueness collision or foreign key failure aborts the import. Repeated values and preserved identifiers can still identify people. Treat policy review as a data-owner responsibility.
+The worker reads one repeatable-read snapshot. Review the [masking rules and supported types](../../docs/masking.md) before writing a policy. Define every public table and column with parent tables first. Use the same domain for each corresponding pseudonymized foreign key. The importer checks constraints, reseeds owned sequences and refuses schema drift. Destination SQL runs with administrator privileges.
 
 ## Operations and recovery
 
@@ -49,7 +40,7 @@ graft-refresh --template=masked-pg --action=revoke --uid="$SNAPSHOT_UID"
 graft-refresh --template=masked-pg --action=collect
 ```
 
-Revocation blocks new pins and causes the controller to delete affected branches on reconciliation, normally within its 30-second audit interval plus teardown time. It is asynchronous. During an incident, suspend refreshes, restrict network access and revoke every affected UID. Replacing the active snapshot alone leaves older branches usable.
+Revocation first blocks new pins. The Job waits for the Services and writer Pods of matching branches to disappear, even if the manager is offline. The manager watches template updates and removes the remaining credentials, branch objects and storage. Retry the same UID while its history entry exists if the Job is interrupted. Inspect both the Job result and runtime inventories. An API deletion cannot prove that a process on an unreachable node has stopped. During an incident, suspend refreshes, restrict network access and revoke every affected UID. Publishing a replacement leaves older branches usable.
 
 Collection runs before each refresh. It keeps the current snapshot and its base PVC, plus older generations while a branch is pinned. It counts terminating requests. If a publisher receives an ambiguous API response, it leaves the candidate intact for a later sweep. Unreferenced build volumes older than 40 minutes are eligible for cleanup. A stopped scheduler requires an explicit collection run. History is bounded at 128 records with room reserved to revoke the head.
 

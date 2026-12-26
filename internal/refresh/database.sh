@@ -7,10 +7,14 @@ if [ "$1" = build ]; then
 else
     chmod 0700 "$PGDATA"
     LC_ALL=C pg_controldata | grep -Eq '^Database cluster state:[[:space:]]+shut down$'
-    if [ -f /checks/canary ]; then
-        [ -s /checks/canary ]
+    if [ "${2:-}" = checks ]; then
+        cp /checks/canary /work/canary
+        LC_ALL=C awk '
+            NR > 64 || length > 256 || !/^[A-Za-z0-9_.-]+$/ { exit 1 }
+            END { if (!NR) exit 1 }
+        ' /work/canary
         rc=0
-        LC_ALL=C grep -rqaFf /checks/canary "$PGDATA" || rc=$?
+        LC_ALL=C grep -rqaFf /work/canary "$PGDATA" || rc=$?
         [ "$rc" = 1 ] || exit 1
     fi
 fi
@@ -28,6 +32,31 @@ SELECT (SELECT array_agg(id) FROM public.graft_marker) = ARRAY[1]
 SQL
 )
     [ "$result" = t ]
+    if [ "${2:-}" = checks ]; then
+        # A raw file scan can miss compressed values in TOAST storage.
+        psql -Xqw -v ON_ERROR_STOP=1 >/work/canary.log 2>&1 <<'SQL'
+DO $scan$
+DECLARE
+    markers text[] := string_to_array(rtrim(pg_read_file('/work/canary'), E'\n'), E'\n');
+    relation regclass;
+    found_marker boolean;
+BEGIN
+    FOR relation IN
+        SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
+    LOOP
+        EXECUTE format(
+            'SELECT EXISTS (SELECT FROM %s AS r WHERE EXISTS
+                (SELECT FROM unnest($1) AS marker WHERE strpos(row_to_json(r)::text, marker) > 0))',
+            relation)
+        INTO found_marker USING markers;
+        IF found_marker THEN
+            RAISE EXCEPTION 'canary detected';
+        END IF;
+    END LOOP;
+END
+$scan$;
+SQL
+    fi
     pg_amcheck --install-missing --database=postgres >/work/check.log 2>&1
 fi
 pg_ctl -w -m fast stop

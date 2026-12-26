@@ -87,6 +87,7 @@ func (b build) pod(check bool) *core.Pod {
 	if check {
 		db.VolumeMounts = append(db.VolumeMounts, core.VolumeMount{Name: "work", MountPath: "/run/graft"})
 		if b.Checks != "" {
+			db.Command = append(db.Command, "checks")
 			mount("checks", "/checks", core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{
 				LocalObjectReference: core.LocalObjectReference{Name: b.Checks}, Items: []core.KeyToPath{{Key: "canary", Path: "canary"}},
 			}})

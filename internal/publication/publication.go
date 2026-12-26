@@ -117,19 +117,33 @@ func Pinned(ctx context.Context, c client.Reader, t *graft.DatabaseTemplate, pre
 	if len(t.Status.Previous) == 0 {
 		return pins, nil
 	}
+	err := WalkPins(ctx, c, previewNamespace, func(b *graft.DatabaseBranch) {
+		pins[b.Status.SnapshotUID] = true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return pins, nil
+}
+
+// WalkPins includes terminating branches and reads a single paginated inventory.
+func WalkPins(ctx context.Context, c client.Reader, previewNamespace string, visit func(*graft.DatabaseBranch)) error {
+	if previewNamespace == "" {
+		return errors.New("expected a preview namespace")
+	}
 	options := &client.ListOptions{Namespace: previewNamespace, Limit: 500}
 	for {
 		var branches graft.DatabaseBranchList
 		if err := c.List(ctx, &branches, options); err != nil {
-			return nil, err
+			return err
 		}
-		for _, branch := range branches.Items {
-			if uid := branch.Status.SnapshotUID; uid != "" {
-				pins[uid] = true
+		for i := range branches.Items {
+			if branch := &branches.Items[i]; branch.Status.SnapshotUID != "" {
+				visit(branch)
 			}
 		}
 		if branches.Continue == "" {
-			return pins, nil
+			return nil
 		}
 		options.Continue = branches.Continue
 	}

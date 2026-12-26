@@ -194,11 +194,17 @@ func TestFinalizerResumesAfterEachLostDeleteResponse(t *testing.T) {
 			return lost
 		},
 	})
-	for range branchResources {
+	for pass := range 2 {
 		r := Reconciler{Client: unreliable, RuntimeNamespace: "runtime"}
 		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
 		if !errors.Is(err, lost) {
 			t.Fatalf("expected interruption, got %v after deleting %v", err, deleted)
+		}
+		if pass == 0 {
+			assertAccessRemoved(t, base, b)
+			if deleted["claim"] || deleted["server"] {
+				t.Fatal("released storage or identity without confirming writer termination")
+			}
 		}
 		if currentBranch(t, base, b).Status.Phase != "Deleting" {
 			t.Fatal("released finalizer during interrupted cleanup")
@@ -212,5 +218,39 @@ func TestFinalizerResumesAfterEachLostDeleteResponse(t *testing.T) {
 	step(t, base, b, now)
 	if err := base.Get(t.Context(), client.ObjectKeyFromObject(b), b); !apierrors.IsNotFound(err) {
 		t.Fatalf("branch not finalized: %v", err)
+	}
+}
+
+func TestWriterRejectsUnexpectedConfiguration(t *testing.T) {
+	pod := databasePod(desiredBranch(), "runtime")
+	scheduled := pod.DeepCopy()
+	scheduled.Spec.NodeName = "node-1"
+	scheduled.Spec.DNSPolicy = corev1.DNSClusterFirst
+	scheduled.Spec.RestartPolicy = corev1.RestartPolicyAlways
+	scheduled.Spec.Containers[0].TerminationMessagePath = "/dev/termination-log"
+	if !matches(pod, scheduled) {
+		t.Fatal("rejected scheduled writer")
+	}
+	for name, mutate := range map[string]func(*corev1.PodSpec){
+		"host":     func(p *corev1.PodSpec) { p.HostNetwork = true },
+		"token":    func(p *corev1.PodSpec) { p.AutomountServiceAccountToken = new(true) },
+		"init":     func(p *corev1.PodSpec) { p.InitContainers = []corev1.Container{{Name: "unexpected"}} },
+		"sidecar":  func(p *corev1.PodSpec) { p.Containers = append(p.Containers, corev1.Container{Name: "sidecar"}) },
+		"argument": func(p *corev1.PodSpec) { p.Containers[0].Args = []string{"unexpected"} },
+		"environment": func(p *corev1.PodSpec) {
+			p.Containers[0].Env = append(p.Containers[0].Env, corev1.EnvVar{Name: "OTHER"})
+		},
+		"privilege":   func(p *corev1.PodSpec) { p.Containers[0].SecurityContext.Privileged = new(true) },
+		"data":        func(p *corev1.PodSpec) { p.Volumes[0].PersistentVolumeClaim.ClaimName = "other" },
+		"credentials": func(p *corev1.PodSpec) { p.Volumes[1].Secret.SecretName = "other" },
+		"probe":       func(p *corev1.PodSpec) { p.Containers[0].ReadinessProbe.Exec.Command = []string{"true"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := scheduled.DeepCopy()
+			mutate(&changed.Spec)
+			if matches(pod, changed) {
+				t.Fatal("accepted writer drift")
+			}
+		})
 	}
 }

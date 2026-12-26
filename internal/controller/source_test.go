@@ -8,6 +8,7 @@ import (
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
+	networking "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -92,7 +93,12 @@ func TestPinnedGenerationSurvivesRotationButNotRevocation(t *testing.T) {
 	if err := c.Update(t.Context(), template); err != nil {
 		t.Fatal(err)
 	}
-	for range 4 {
+	step(t, c, b, now)
+	assertAccessRemoved(t, c, b)
+	if err := c.Get(t.Context(), key, &claim); err != nil {
+		t.Fatalf("released volume before confirming writer removal: %v", err)
+	}
+	for range 3 {
 		step(t, c, b, now)
 	}
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(b), b); !apierrors.IsNotFound(err) {
@@ -101,9 +107,19 @@ func TestPinnedGenerationSurvivesRotationButNotRevocation(t *testing.T) {
 	if err := c.Get(t.Context(), key, &claim); !apierrors.IsNotFound(err) {
 		t.Fatalf("claim still present: %v", err)
 	}
+}
+
+func assertAccessRemoved(t *testing.T, c client.Client, b *graft.DatabaseBranch) {
+	t.Helper()
+	key := client.ObjectKey{Namespace: "runtime", Name: resourceName(b)}
+	for _, obj := range []client.Object{&corev1.Pod{}, &corev1.Service{}, &networking.NetworkPolicy{}} {
+		if err := c.Get(t.Context(), key, obj); !apierrors.IsNotFound(err) {
+			t.Errorf("still serving via %T: %v", obj, err)
+		}
+	}
 	key.Namespace = b.Namespace
 	if err := c.Get(t.Context(), key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("access still present: %v", err)
+		t.Errorf("access still present: %v", err)
 	}
 }
 
@@ -118,7 +134,7 @@ func TestRevocationDuringProvisioningBlocksCredentials(t *testing.T) {
 	markReady(t, base, client.ObjectKey{Namespace: "runtime", Name: resourceName(b)})
 	c := interceptor.NewClient(base, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*corev1.Pod); ok {
+			if _, ok := obj.(*corev1.Pod); ok && template.Status.Active != nil {
 				template.Status.Active = nil
 				if err := c.Update(ctx, template); err != nil {
 					t.Fatal(err)
@@ -148,4 +164,71 @@ func TestLegacyStaticPinRestoresWithoutRebasing(t *testing.T) {
 	if s := currentBranch(t, c, b).Status; s.Managed || s.SnapshotRef != snap.Name || s.Phase != "Provisioning" {
 		t.Fatalf("legacy pin: %+v", s)
 	}
+}
+
+func TestStaticSourceDisappearanceStopsAccessAndPreservesData(t *testing.T) {
+	for _, name := range []string{"template", "snapshot"} {
+		t.Run(name, func(t *testing.T) {
+			b := desiredBranch()
+			template, snap := approvedSource()
+			c := branchClient(t, b, template, snap)
+			now := b.CreationTimestamp.Time
+			for range 3 {
+				step(t, c, b, now)
+			}
+			key := client.ObjectKey{Namespace: "runtime", Name: resourceName(b)}
+			markReady(t, c, key)
+			step(t, c, b, now)
+			if currentBranch(t, c, b).Status.Phase != "Ready" {
+				t.Fatal("writer not ready")
+			}
+			var source client.Object = template
+			if name == "snapshot" {
+				source = snap
+			}
+			if err := c.Delete(t.Context(), source); err != nil {
+				t.Fatal(err)
+			}
+			step(t, c, b, now)
+			if s := currentBranch(t, c, b).Status; s.Phase == "Ready" || s.Endpoint != "" || s.SnapshotUID != string(snap.UID) {
+				t.Fatalf("unexpected status after source loss: %+v", s)
+			}
+			if err := c.Get(t.Context(), key, &corev1.PersistentVolumeClaim{}); err != nil {
+				t.Fatalf("lost volume: %v", err)
+			}
+			assertAccessRemoved(t, c, b)
+		})
+	}
+}
+
+func TestSnapshotDisappearsDuringCredentialPublication(t *testing.T) {
+	b := desiredBranch()
+	template, snap := approvedSource()
+	base := branchClient(t, b, template, snap)
+	now := b.CreationTimestamp.Time
+	for range 3 {
+		step(t, base, b, now)
+	}
+	markReady(t, base, client.ObjectKey{Namespace: "runtime", Name: resourceName(b)})
+	removed := false
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok && !removed {
+				if err := c.Delete(ctx, snap); err != nil {
+					t.Fatal(err)
+				}
+				removed = true
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+			t.Fatalf("created %T during source loss", obj)
+			return nil
+		},
+	})
+	step(t, c, b, now)
+	if !removed || currentBranch(t, c, b).Status.Phase != "Failed" {
+		t.Fatal("missed snapshot removal")
+	}
+	assertAccessRemoved(t, base, b)
 }

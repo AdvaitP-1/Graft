@@ -42,7 +42,10 @@ metadata:
 rules:
   - apiGroups: [graft.dev]
     resources: [databasetemplates]
-    verbs: [get]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
   - apiGroups: [snapshot.storage.k8s.io]
     resources: [volumesnapshots]
     verbs: [get]
@@ -58,6 +61,37 @@ kind: RoleBinding
 metadata:
   name: graft-manager
   namespace: graft-db
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: graft-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: graft-manager
+  namespace: graft-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [graft-manager]
+    verbs: [get, update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager
+  namespace: graft-system
 subjects:
   - kind: ServiceAccount
     name: graft-manager

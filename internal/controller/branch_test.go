@@ -210,3 +210,28 @@ func TestFinalizationSurvivesRestartAndProtectsForeignResources(t *testing.T) {
 		}
 	}
 }
+
+func TestStalledWriterWaitsForEventWithoutMissingExpiry(t *testing.T) {
+	b := desiredBranch()
+	template, snap := approvedSource()
+	c := branchClient(t, b, template, snap)
+	now := b.CreationTimestamp.Time
+	for range 3 {
+		step(t, c, b, now)
+	}
+	stalled := currentBranch(t, c, b)
+	result := step(t, c, b, now.Add(time.Minute))
+	if stalled.Status.Phase != "Provisioning" || result.RequeueAfter != auditInterval ||
+		stalled.ResourceVersion != currentBranch(t, c, b).ResourceVersion {
+		t.Fatalf("unexpected stalled branch status or retry: %+v %v", stalled.Status, result)
+	}
+	deadline := now.Add(b.Spec.TTL.Duration)
+	if result := step(t, c, b, deadline.Add(-time.Second)); result.RequeueAfter != time.Second {
+		t.Fatalf("retry past TTL: %v", result)
+	}
+	step(t, c, b, deadline)
+	key := client.ObjectKey{Namespace: "runtime", Name: resourceName(b)}
+	if err := c.Get(t.Context(), key, &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("stalled writer at expiry: %v", err)
+	}
+}

@@ -60,25 +60,40 @@ func matches(want, current client.Object) bool {
 		return equality.Semantic.DeepEqual(w.Spec, current.(*networking.NetworkPolicy).Spec)
 	case *corev1.PersistentVolumeClaim:
 		actual := current.(*corev1.PersistentVolumeClaim).Spec
-		return equality.Semantic.DeepEqual(w.Spec.DataSource, actual.DataSource) && equality.Semantic.DeepEqual(w.Spec.StorageClassName, actual.StorageClassName)
+		return (actual.VolumeMode == nil || *actual.VolumeMode == corev1.PersistentVolumeFilesystem) &&
+			equality.Semantic.DeepEqual(w.Spec.AccessModes, actual.AccessModes) &&
+			equality.Semantic.DeepEqual(w.Spec.DataSource, actual.DataSource) &&
+			equality.Semantic.DeepEqual(w.Spec.StorageClassName, actual.StorageClassName)
 	case *corev1.Service:
 		actual := current.(*corev1.Service).Spec
-		return (actual.Type == "" || actual.Type == corev1.ServiceTypeClusterIP) && maps.Equal(w.Spec.Selector, actual.Selector) && equality.Semantic.DeepDerivative(w.Spec.Ports, actual.Ports)
+		return (actual.Type == "" || actual.Type == corev1.ServiceTypeClusterIP) &&
+			len(actual.ExternalIPs) == 0 && !actual.PublishNotReadyAddresses &&
+			maps.Equal(w.Spec.Selector, actual.Selector) && len(actual.Ports) == 1 &&
+			equality.Semantic.DeepDerivative(w.Spec.Ports, actual.Ports)
 	case *corev1.Pod:
 		actual := current.(*corev1.Pod).Spec
-		return len(actual.Containers) == 1 && actual.Containers[0].Image == w.Spec.Containers[0].Image &&
-			equality.Semantic.DeepDerivative(w.Spec.Volumes, actual.Volumes) &&
-			equality.Semantic.DeepEqual(w.Spec.Containers[0].Command, actual.Containers[0].Command)
+		return matchesWriter(&w.Spec, &actual)
 	default:
 		return false
 	}
 }
 
+func matchesWriter(want, actual *corev1.PodSpec) bool {
+	if len(actual.Containers) != 1 || len(actual.InitContainers) != 0 || len(actual.EphemeralContainers) != 0 ||
+		actual.HostNetwork || actual.HostPID || actual.HostIPC || len(actual.Volumes) != len(want.Volumes) {
+		return false
+	}
+	w, a := want.Containers[0], actual.Containers[0]
+	return len(a.Args) == 0 && len(a.EnvFrom) == 0 &&
+		equality.Semantic.DeepEqual(w.Command, a.Command) &&
+		equality.Semantic.DeepEqual(w.Env, a.Env) &&
+		equality.Semantic.DeepEqual(w.VolumeMounts, a.VolumeMounts) &&
+		equality.Semantic.DeepEqual(w.SecurityContext, a.SecurityContext) &&
+		equality.Semantic.DeepDerivative(*want, *actual)
+}
+
 func (r *Reconciler) provision(ctx context.Context, b *graft.DatabaseBranch, t *graft.DatabaseTemplate, snap *snapshotv1.VolumeSnapshot) (bool, error) {
 	ns := r.RuntimeNamespace
-	if err := r.ensure(ctx, networkPolicy(b, ns), &networking.NetworkPolicy{}, false); err != nil {
-		return false, err
-	}
 	server, err := r.serverSecret(ctx, b)
 	if err != nil {
 		return false, err
@@ -99,9 +114,12 @@ func (r *Reconciler) provision(ctx context.Context, b *graft.DatabaseBranch, t *
 	if err := r.ensure(ctx, claim, &corev1.PersistentVolumeClaim{}, b.Status.SecretName != ""); err != nil {
 		return false, err
 	}
+	if err := r.ensure(ctx, networkPolicy(b, ns), &networking.NetworkPolicy{}, false); err != nil {
+		return false, err
+	}
 	svc := &corev1.Service{ObjectMeta: metadata(b, ns), Spec: corev1.ServiceSpec{
 		Selector: map[string]string{ownerLabel: string(b.UID)},
-		Ports:    []corev1.ServicePort{{Name: "postgres", Port: port, TargetPort: intstr.FromInt32(port)}},
+		Ports:    []corev1.ServicePort{{Name: "postgres", Port: port, Protocol: corev1.ProtocolTCP, TargetPort: intstr.FromInt32(port)}},
 	}}
 	if err := r.ensure(ctx, svc, &corev1.Service{}, false); err != nil {
 		return false, err
@@ -138,7 +156,10 @@ func (r *Reconciler) serverSecret(ctx context.Context, b *graft.DatabaseBranch) 
 	if err != nil {
 		return nil, err
 	}
-	if s.Labels[ownerLabel] != string(b.UID) || !s.DeletionTimestamp.IsZero() || s.Immutable == nil || !*s.Immutable {
+	if s.Labels[ownerLabel] != string(b.UID) || !s.DeletionTimestamp.IsZero() || s.Immutable == nil || !*s.Immutable ||
+		string(s.Data["host"]) != endpoint(key.Name, key.Namespace) || string(s.Data["port"]) != "5432" ||
+		string(s.Data["username"]) != "graft" || string(s.Data["database"]) != "postgres" ||
+		len(s.Data["password"]) == 0 || len(s.Data["ca.crt"]) == 0 || len(s.Data["tls.crt"]) == 0 || len(s.Data["tls.key"]) == 0 {
 		return nil, fmt.Errorf("%w: unexpected server secret", errConflict)
 	}
 	return s, nil
@@ -157,10 +178,12 @@ func (r *Reconciler) publish(ctx context.Context, b *graft.DatabaseBranch, serve
 	var existing corev1.Secret
 	err := r.Get(ctx, client.ObjectKeyFromObject(s), &existing)
 	if apierrors.IsNotFound(err) {
-		if b.Status.Managed {
-			if _, _, err := r.resolveTemplate(ctx, b); err != nil {
-				return err
-			}
+		source, _, _, err := r.resolveSource(ctx, b)
+		if err != nil {
+			return err
+		}
+		if source == nil {
+			return fmt.Errorf("%w: source changed before credential publication", errConflict)
 		}
 		return r.Create(ctx, s)
 	}
@@ -213,7 +236,7 @@ func databasePod(b *graft.DatabaseBranch, ns string) *corev1.Pod {
 			},
 			ReadinessProbe: &corev1.Probe{
 				ProbeHandler:  corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/sh", "-ec", postgres.ReadinessScript}}},
-				PeriodSeconds: 2, TimeoutSeconds: 2, FailureThreshold: 2,
+				PeriodSeconds: 2, TimeoutSeconds: 2, SuccessThreshold: 1, FailureThreshold: 2,
 			},
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "data", MountPath: "/var/lib/postgresql"},

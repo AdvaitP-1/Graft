@@ -3,13 +3,10 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
-	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -19,7 +16,6 @@ import (
 
 const (
 	branchFinalizer = "graft.dev/branch-cleanup"
-	pollInterval    = 500 * time.Millisecond
 	retryInterval   = 5 * time.Second
 	auditInterval   = 30 * time.Second
 )
@@ -52,7 +48,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	expiry := branch.CreationTimestamp.Add(branch.Spec.TTL.Duration)
 	remaining := expiry.Sub(r.now())
 	if remaining <= 0 {
-		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &branch, preconditions(&branch)))
+		return r.retire(ctx, &branch)
 	}
 	if !controllerutil.ContainsFinalizer(&branch, branchFinalizer) {
 		patch := client.MergeFromWithOptions(branch.DeepCopy(), client.MergeFromWithOptimisticLock{})
@@ -65,7 +61,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	defer cancel()
 	next, err := r.advance(active, &branch)
 	if errors.Is(err, errRevoked) || !r.now().Before(expiry) {
-		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &branch, preconditions(&branch)))
+		return r.retire(ctx, &branch)
 	}
 	if err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "Reconciling database branch")
@@ -87,44 +83,27 @@ func failed(reason, message string) progress {
 }
 
 func (r *Reconciler) advance(ctx context.Context, branch *graft.DatabaseBranch) (progress, error) {
-	template, next, err := r.resolveTemplate(ctx, branch)
+	pinned := branch.Status.TemplateUID != ""
+	template, snapshot, next, err := r.resolveSource(ctx, branch)
 	if template == nil {
+		if pinned && err == nil {
+			_, err = r.isolate(ctx, branch)
+		}
 		return next, err
 	}
-	status := &branch.Status
-	var snapshot snapshotv1.VolumeSnapshot
-	key := client.ObjectKey{Namespace: r.RuntimeNamespace, Name: status.SnapshotRef}
-	if err := r.Get(ctx, key, &snapshot); err != nil {
-		if apierrors.IsNotFound(err) {
-			return progress{"Pending", "SnapshotNotFound", "Waiting for the approved snapshot", retryInterval}, nil
-		}
-		return progress{}, fmt.Errorf("read snapshot: %w", err)
-	}
-	if !snapshot.DeletionTimestamp.IsZero() || string(snapshot.UID) != status.SnapshotUID {
-		return failed("SnapshotChanged", "Snapshot is deleting or its identity changed"), nil
-	}
-	s := snapshot.Status
-	if s != nil && s.Error != nil {
-		return failed("SnapshotError", "The snapshot controller reported an error"), nil
-	}
-	if s == nil || s.ReadyToUse == nil || !*s.ReadyToUse {
-		return progress{"Pending", "SnapshotNotReady", "Waiting for snapshot readiness", retryInterval}, nil
-	}
-	if s.BoundVolumeSnapshotContentName == nil || *s.BoundVolumeSnapshotContentName == "" ||
-		s.RestoreSize == nil || s.RestoreSize.Sign() <= 0 {
-		return failed("InvalidSnapshot", "Snapshot requires bound content and a positive restore size"), nil
-	}
 
-	ready, err := r.provision(ctx, branch, template, &snapshot)
+	ready, err := r.provision(ctx, branch, template, snapshot)
 	if errors.Is(err, errConflict) {
-		return failed("ResourceConflict", "A branch resource is missing or has unexpected ownership or configuration"), nil
+		_, stopErr := r.isolate(ctx, branch)
+		return failed("ResourceConflict", "A branch resource is missing or has unexpected ownership or configuration"), stopErr
 	}
 	if err != nil {
 		return progress{}, err
 	}
 	if !ready {
-		return progress{"Provisioning", "WaitingForDatabase", "Waiting for PostgreSQL readiness", pollInterval}, nil
+		return progress{"Provisioning", "WaitingForDatabase", "Waiting for PostgreSQL readiness", auditInterval}, nil
 	}
+	status := &branch.Status
 	status.SecretName = resourceName(branch)
 	status.Endpoint = endpoint(status.SecretName, r.RuntimeNamespace)
 	return progress{"Ready", "DatabaseReady", "PostgreSQL is ready", auditInterval}, nil
@@ -139,6 +118,8 @@ func (r *Reconciler) record(ctx context.Context, branch *graft.DatabaseBranch, p
 	ready := metav1.ConditionFalse
 	if next.phase == "Ready" {
 		ready = metav1.ConditionTrue
+	} else {
+		status.Endpoint = ""
 	}
 	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:               "Ready",

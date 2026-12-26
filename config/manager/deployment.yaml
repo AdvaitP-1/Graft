@@ -13,9 +13,12 @@ metadata:
   name: graft-manager
   namespace: graft-system
 spec:
-  replicas: 1
+  replicas: 2
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: graft-manager
@@ -25,6 +28,13 @@ spec:
         app: graft-manager
     spec:
       serviceAccountName: graft-manager
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: graft-manager
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -36,6 +46,10 @@ spec:
           image: localhost/graft-manager:m1
           imagePullPolicy: IfNotPresent
           command: ["/manager"]
+          args:
+            - --preview-namespace=graft-preview
+            - --runtime-namespace=graft-db
+            - --leader-election-namespace=graft-system
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

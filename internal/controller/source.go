@@ -7,6 +7,7 @@ import (
 	"time"
 
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -76,4 +77,35 @@ func approved(status graft.DatabaseTemplateStatus, pin *graft.DatabaseBranchStat
 	}
 	g := status.Active
 	return g != nil && !g.Revoked && g.SnapshotUID == pin.SnapshotUID && g.SnapshotRef == pin.SnapshotRef
+}
+
+func (r *Reconciler) resolveSource(ctx context.Context, b *graft.DatabaseBranch) (*graft.DatabaseTemplate, *snapshotv1.VolumeSnapshot, progress, error) {
+	template, next, err := r.resolveTemplate(ctx, b)
+	if template == nil {
+		return nil, nil, next, err
+	}
+	var snapshot snapshotv1.VolumeSnapshot
+	key := client.ObjectKey{Namespace: r.RuntimeNamespace, Name: b.Status.SnapshotRef}
+	if err := r.Get(ctx, key, &snapshot); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, progress{"Pending", "SnapshotNotFound", "Waiting for the approved snapshot", retryInterval}, nil
+		}
+		return nil, nil, progress{}, fmt.Errorf("read snapshot: %w", err)
+	}
+	if !snapshot.DeletionTimestamp.IsZero() || string(snapshot.UID) != b.Status.SnapshotUID {
+		return nil, nil, failed("SnapshotChanged", "Snapshot is deleting or its identity changed"), nil
+	}
+	s := snapshot.Status
+	if s != nil && s.Error != nil {
+		return nil, nil, failed("SnapshotError", "The snapshot controller reported an error"), nil
+	}
+	if s == nil || s.ReadyToUse == nil || !*s.ReadyToUse {
+		return nil, nil, progress{"Pending", "SnapshotNotReady", "Waiting for snapshot readiness", retryInterval}, nil
+	}
+	if s.BoundVolumeSnapshotContentName == nil || *s.BoundVolumeSnapshotContentName == "" ||
+		s.RestoreSize == nil || s.RestoreSize.Sign() <= 0 {
+		return nil, nil, failed("InvalidSnapshot", "Snapshot requires bound content and a positive restore size"), nil
+	}
+
+	return template, &snapshot, progress{}, nil
 }

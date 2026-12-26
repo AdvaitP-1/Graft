@@ -1,0 +1,72 @@
+package controller
+
+import (
+	"testing"
+
+	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
+	"github.com/AdvaitP-1/Graft/internal/scheme"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+func TestWatchesAreScopedToTheInstallation(t *testing.T) {
+	opts, err := WatchOptions("requests", "databases")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := opts.DefaultNamespaces["requests"]; !ok || len(opts.DefaultNamespaces) != 1 || !opts.ReaderFailOnMissingInformer {
+		t.Fatal("expected a single preview namespace and explicit informer registration")
+	}
+	if len(opts.ByObject) != 2 {
+		t.Fatal("expected only template and writer overrides")
+	}
+	for obj, scope := range opts.ByObject {
+		if _, ok := scope.Namespaces["databases"]; !ok || len(scope.Namespaces) != 1 {
+			t.Errorf("%T has unscoped watches", obj)
+		}
+		switch obj.(type) {
+		case *corev1.Pod:
+			if scope.Label == nil || scope.Label.Matches(labels.Set{}) || !scope.Label.Matches(labels.Set{ownerLabel: "uid"}) {
+				t.Fatal("writer watch must require the branch label")
+			}
+		case *graft.DatabaseTemplate:
+		default:
+			t.Errorf("unexpected watch for %T", obj)
+		}
+	}
+}
+
+func TestIndexedEventsOnlyEnqueueAffectedBranches(t *testing.T) {
+	registry, err := scheme.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := desiredBranch()
+	other := branch.DeepCopy()
+	other.Name, other.UID, other.Spec.TemplateRef = "other", "unrelated", "unrelated"
+	foreign := branch.DeepCopy()
+	foreign.Namespace, foreign.UID = "other-preview", "other-uid"
+	reader := fake.NewClientBuilder().WithScheme(registry).
+		WithIndex(branch, templateIndex, byTemplate).
+		WithIndex(branch, uidIndex, byUID).
+		WithObjects(branch, other, foreign).Build()
+	enqueue := branchRequests(reader, branch.Namespace, "runtime")
+	template, _ := approvedSource()
+	writer := databasePod(branch, "runtime")
+	for _, obj := range []client.Object{template, writer} {
+		got := enqueue(t.Context(), obj)
+		if len(got) != 1 || got[0].NamespacedName != client.ObjectKeyFromObject(branch) {
+			t.Errorf("%T: unexpected requests %v", obj, got)
+		}
+		obj.SetNamespace("other-runtime")
+		if got := enqueue(t.Context(), obj); len(got) != 0 {
+			t.Errorf("foreign %T: %v", obj, got)
+		}
+	}
+	writer.Namespace, writer.Labels = "runtime", nil
+	if got := enqueue(t.Context(), writer); len(got) != 0 {
+		t.Errorf("unrelated pod triggered %v", got)
+	}
+}

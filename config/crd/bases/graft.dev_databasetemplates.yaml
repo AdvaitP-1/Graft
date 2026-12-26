@@ -15,6 +15,9 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .status.active.snapshotRef
+      name: Active
+      type: string
     - jsonPath: .spec.snapshotRef
       name: Snapshot
       type: string
@@ -49,6 +52,8 @@ spec:
                 enum:
                 - postgres
                 type: string
+              managed:
+                type: boolean
               snapshotRef:
                 description: SnapshotRef names the approved VolumeSnapshot in the
                   template namespace.
@@ -64,16 +69,89 @@ spec:
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
             required:
-            - snapshotRef
-            - snapshotUID
             - storageClassName
             type: object
             x-kubernetes-validations:
             - message: template spec is immutable
               rule: self == oldSelf
+            - message: choose either managed publication or a static snapshot name
+                and UID
+              rule: 'has(self.managed) && self.managed ? !has(self.snapshotRef) &&
+                !has(self.snapshotUID) : has(self.snapshotRef) && has(self.snapshotUID)'
+          status:
+            properties:
+              active:
+                properties:
+                  expiresAt:
+                    format: date-time
+                    type: string
+                  publishedAt:
+                    format: date-time
+                    type: string
+                  revoked:
+                    type: boolean
+                  snapshotRef:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  snapshotUID:
+                    maxLength: 36
+                    pattern: ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+                    type: string
+                required:
+                - expiresAt
+                - publishedAt
+                - snapshotRef
+                - snapshotUID
+                type: object
+                x-kubernetes-validations:
+                - message: expiration must follow publication
+                  rule: self.expiresAt > self.publishedAt
+              previous:
+                items:
+                  properties:
+                    expiresAt:
+                      format: date-time
+                      type: string
+                    publishedAt:
+                      format: date-time
+                      type: string
+                    revoked:
+                      type: boolean
+                    snapshotRef:
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    snapshotUID:
+                      maxLength: 36
+                      pattern: ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+                      type: string
+                  required:
+                  - expiresAt
+                  - publishedAt
+                  - snapshotRef
+                  - snapshotUID
+                  type: object
+                  x-kubernetes-validations:
+                  - message: expiration must follow publication
+                    rule: self.expiresAt > self.publishedAt
+                maxItems: 128
+                type: array
+                x-kubernetes-list-map-keys:
+                - snapshotUID
+                x-kubernetes-list-type: map
+            type: object
+            x-kubernetes-validations:
+            - message: a revoked generation cannot be active
+              rule: '!has(self.active) || !has(self.active.revoked) || !self.active.revoked'
+            - message: reserve a history slot for the distinct active generation
+              rule: '!has(self.active) || !has(self.previous) || (size(self.previous)
+                < 128 && self.previous.all(g, g.snapshotUID != self.active.snapshotUID
+                && g.snapshotRef != self.active.snapshotRef))'
         required:
         - spec
         type: object
     served: true
     storage: true
-    subresources: {}
+    subresources:
+      status: {}

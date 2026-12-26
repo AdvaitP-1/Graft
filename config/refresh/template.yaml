@@ -1,0 +1,9 @@
+apiVersion: graft.dev/v1alpha1
+kind: DatabaseTemplate
+metadata:
+  name: masked-pg
+  namespace: graft-db
+spec:
+  managed: true
+  storageClassName: graft-zfs
+  engine: postgres

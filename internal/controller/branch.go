@@ -64,7 +64,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	active, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
 	next, err := r.advance(active, &branch)
-	if !r.now().Before(expiry) {
+	if errors.Is(err, errRevoked) || !r.now().Before(expiry) {
 		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &branch, preconditions(&branch)))
 	}
 	if err != nil {
@@ -87,32 +87,13 @@ func failed(reason, message string) progress {
 }
 
 func (r *Reconciler) advance(ctx context.Context, branch *graft.DatabaseBranch) (progress, error) {
-	var template graft.DatabaseTemplate
-	key := client.ObjectKey{Namespace: r.RuntimeNamespace, Name: branch.Spec.TemplateRef}
-	if err := r.Get(ctx, key, &template); err != nil {
-		if apierrors.IsNotFound(err) {
-			return progress{"Pending", "TemplateNotFound", "Waiting for the approved template", retryInterval}, nil
-		}
-		return progress{}, fmt.Errorf("read template: %w", err)
+	template, next, err := r.resolveTemplate(ctx, branch)
+	if template == nil {
+		return next, err
 	}
-	if !template.DeletionTimestamp.IsZero() || template.Spec.Engine != "postgres" ||
-		template.UID == "" || template.Spec.SnapshotUID == "" || template.Spec.StorageClassName == "" {
-		return failed("InvalidTemplate", "Template is deleting or unsupported"), nil
-	}
-
 	status := &branch.Status
-	if status.TemplateUID == "" && status.SnapshotUID == "" {
-		// Persist both identities before any side effect in the runtime namespace.
-		status.TemplateUID = string(template.UID)
-		status.SnapshotUID = template.Spec.SnapshotUID
-		return progress{"Pending", "SourcePinned", "Checking the approved snapshot", time.Millisecond}, nil
-	}
-	if status.TemplateUID != string(template.UID) || status.SnapshotUID != template.Spec.SnapshotUID {
-		return failed("TemplateChanged", "Template no longer matches the pinned source"), nil
-	}
-
 	var snapshot snapshotv1.VolumeSnapshot
-	key.Name = template.Spec.SnapshotRef
+	key := client.ObjectKey{Namespace: r.RuntimeNamespace, Name: status.SnapshotRef}
 	if err := r.Get(ctx, key, &snapshot); err != nil {
 		if apierrors.IsNotFound(err) {
 			return progress{"Pending", "SnapshotNotFound", "Waiting for the approved snapshot", retryInterval}, nil
@@ -134,7 +115,7 @@ func (r *Reconciler) advance(ctx context.Context, branch *graft.DatabaseBranch) 
 		return failed("InvalidSnapshot", "Snapshot requires bound content and a positive restore size"), nil
 	}
 
-	ready, err := r.provision(ctx, branch, &template, &snapshot)
+	ready, err := r.provision(ctx, branch, template, &snapshot)
 	if errors.Is(err, errConflict) {
 		return failed("ResourceConflict", "A branch resource is missing or has unexpected ownership or configuration"), nil
 	}

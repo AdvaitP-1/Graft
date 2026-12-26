@@ -157,6 +157,11 @@ func (r *Reconciler) publish(ctx context.Context, b *graft.DatabaseBranch, serve
 	var existing corev1.Secret
 	err := r.Get(ctx, client.ObjectKeyFromObject(s), &existing)
 	if apierrors.IsNotFound(err) {
+		if b.Status.Managed {
+			if _, _, err := r.resolveTemplate(ctx, b); err != nil {
+				return err
+			}
+		}
 		return r.Create(ctx, s)
 	}
 	if err != nil {

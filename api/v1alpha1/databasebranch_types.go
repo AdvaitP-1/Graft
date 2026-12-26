@@ -20,6 +20,8 @@ type DatabaseBranchStatus struct {
 	Phase              string       `json:"phase,omitempty"`
 	ObservedGeneration int64        `json:"observedGeneration,omitempty"`
 	ExpiresAt          *metav1.Time `json:"expiresAt,omitempty"`
+	SnapshotRef        string       `json:"snapshotRef,omitempty"`
+	Managed            bool         `json:"managed,omitempty"`
 	SnapshotUID        string       `json:"snapshotUID,omitempty"`
 	TemplateUID        string       `json:"templateUID,omitempty"`
 	Endpoint           string       `json:"endpoint,omitempty"`

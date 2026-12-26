@@ -18,13 +18,21 @@ type capture struct {
 	plan    Plan
 	uid     types.UID
 	driver  string
-	sources map[string]string
+	sources map[string]sourceVolume
+}
+
+const longhornDriver = "driver.longhorn.io"
+
+type sourceVolume struct {
+	name     string
+	capacity int64
 }
 
 type member struct {
 	name, sourceHandle, snapshotHandle, groupHandle string
 	uid, contentUID, groupContentUID                types.UID
 	bytes                                           int64
+	fromCapacity                                    bool
 }
 
 func value[T any](p *T) T {
@@ -39,20 +47,20 @@ func matches(ref *core.ObjectReference, obj client.Object) bool {
 	return ref != nil && obj.GetUID() != "" && ref.UID == obj.GetUID() && ref.Namespace == obj.GetNamespace() && ref.Name == obj.GetName()
 }
 
-func volumeHandle(ctx context.Context, c client.Reader, claim *core.PersistentVolumeClaim, driver string) (string, error) {
+func boundVolume(ctx context.Context, c client.Reader, claim *core.PersistentVolumeClaim, driver string) (*core.PersistentVolume, error) {
 	var pv core.PersistentVolume
 	if err := c.Get(ctx, client.ObjectKey{Name: claim.Spec.VolumeName}, &pv); err != nil {
-		return "", err
+		return nil, err
 	}
 	csi := pv.Spec.CSI
-	if !matches(pv.Spec.ClaimRef, claim) || pv.DeletionTimestamp != nil || pv.Status.Phase != core.VolumeBound ||
+	if value(claim.Spec.VolumeMode) == core.PersistentVolumeBlock || !matches(pv.Spec.ClaimRef, claim) || pv.DeletionTimestamp != nil || pv.Status.Phase != core.VolumeBound ||
 		csi == nil || csi.Driver != driver || csi.VolumeHandle == "" || value(pv.Spec.VolumeMode) == core.PersistentVolumeBlock {
-		return "", fmt.Errorf("expected bound CSI filesystem for %s", claim.Name)
+		return nil, fmt.Errorf("expected bound CSI filesystem for %s", claim.Name)
 	}
-	return csi.VolumeHandle, nil
+	return &pv, nil
 }
 
-func (p Plan) sources(ctx context.Context, c client.Reader, driver string) (map[string]string, error) {
+func (p Plan) sources(ctx context.Context, c client.Reader, driver string) (map[string]sourceVolume, error) {
 	var claims core.PersistentVolumeClaimList
 	if err := c.List(ctx, &claims, client.InNamespace(p.Namespace), client.MatchingLabels(p.Selector)); err != nil {
 		return nil, err
@@ -64,20 +72,30 @@ func (p Plan) sources(ctx context.Context, c client.Reader, driver string) (map[
 	if len(claims.Items) != len(expected) {
 		return nil, errors.New("selector did not match exact source set")
 	}
-	result := map[string]string{}
+	result := map[string]sourceVolume{}
 	for i := range claims.Items {
 		claim := &claims.Items[i]
 		if claim.UID == "" || expected[claim.Name] != claim.UID || claim.DeletionTimestamp != nil || claim.Status.Phase != core.ClaimBound {
 			return nil, fmt.Errorf("unexpected or unbound source %s", claim.Name)
 		}
-		handle, err := volumeHandle(ctx, c, claim, driver)
+		pv, err := boundVolume(ctx, c, claim, driver)
 		if err != nil {
 			return nil, err
 		}
-		if result[handle] != "" {
+		handle := pv.Spec.CSI.VolumeHandle
+		if _, exists := result[handle]; exists {
 			return nil, errors.New("duplicate source volume handle")
 		}
-		result[handle] = claim.Name
+		source := sourceVolume{name: claim.Name}
+		if driver == longhornDriver {
+			capacity := claim.Status.Capacity.Storage()
+			bytes, exact := capacity.AsInt64()
+			if !exact || bytes <= 0 || capacity.Cmp(*pv.Spec.Capacity.Storage()) != 0 {
+				return nil, fmt.Errorf("unverified source capacity for %s", claim.Name)
+			}
+			source.capacity = bytes
+		}
+		result[handle] = source
 	}
 	return result, nil
 }
@@ -102,7 +120,7 @@ func (a capture) inspect(ctx context.Context, c client.Reader) (map[string]membe
 		return nil, err
 	}
 	if !maps.Equal(a.sources, current) {
-		return nil, errors.New("source handles changed during capture")
+		return nil, errors.New("source bindings changed during capture")
 	}
 	var gc group.VolumeGroupSnapshotContent
 	if err := c.Get(ctx, client.ObjectKey{Name: value(g.Status.BoundVolumeGroupSnapshotContentName)}, &gc); err != nil {
@@ -127,16 +145,27 @@ func (a capture) expectedMembers(g *group.VolumeGroupSnapshot, gc *group.VolumeG
 	}
 	expected := map[string]member{}
 	seen := map[string]bool{}
+	fromCapacity := a.driver == longhornDriver && !slices.ContainsFunc(status.VolumeSnapshotInfoList, func(info group.VolumeSnapshotInfo) bool {
+		return info.RestoreSize != nil
+	})
 	for _, i := range status.VolumeSnapshotInfoList {
-		source := a.sources[i.VolumeHandle]
-		if source == "" || expected[source].sourceHandle != "" || i.SnapshotHandle == "" || seen[i.SnapshotHandle] || !value(i.ReadyToUse) || value(i.RestoreSize) <= 0 {
+		source, ok := a.sources[i.VolumeHandle]
+		if !ok || expected[source.name].sourceHandle != "" || i.SnapshotHandle == "" || seen[i.SnapshotHandle] || !value(i.ReadyToUse) {
 			return nil, errors.New("incomplete or duplicate member in group content")
 		}
+		size := value(i.RestoreSize)
+		if fromCapacity {
+			size = source.capacity
+		}
+		if size <= 0 || (source.capacity > 0 && size != source.capacity) {
+			return nil, fmt.Errorf("invalid group restore size for %s", source.name)
+		}
 		seen[i.SnapshotHandle] = true
-		expected[source] = member{
+		expected[source.name] = member{
 			sourceHandle:    i.VolumeHandle,
 			snapshotHandle:  i.SnapshotHandle,
-			bytes:           *i.RestoreSize,
+			bytes:           size,
+			fromCapacity:    fromCapacity,
 			groupHandle:     *status.VolumeGroupSnapshotHandle,
 			groupContentUID: gc.UID,
 		}
@@ -197,8 +226,15 @@ func belongsTo(s *snap.VolumeSnapshot, g *group.VolumeGroupSnapshot) bool {
 func (m member) valid(s *snap.VolumeSnapshot, c *snap.VolumeSnapshotContent, driver string) bool {
 	spec, status := c.Spec, c.Status
 	return c.UID != "" && c.DeletionTimestamp == nil && matches(&spec.VolumeSnapshotRef, s) &&
-		spec.Driver == driver && spec.DeletionPolicy == snap.VolumeSnapshotContentDelete && spec.Source.SnapshotHandle == nil && value(spec.Source.VolumeHandle) == m.sourceHandle &&
+		value(spec.SourceVolumeMode) != core.PersistentVolumeBlock && spec.Driver == driver && spec.DeletionPolicy == snap.VolumeSnapshotContentDelete &&
+		spec.Source.SnapshotHandle == nil && value(spec.Source.VolumeHandle) == m.sourceHandle &&
 		status != nil && status.Error == nil && value(status.ReadyToUse) && value(status.VolumeGroupSnapshotHandle) == m.groupHandle &&
-		value(status.SnapshotHandle) == m.snapshotHandle && value(status.RestoreSize) == m.bytes &&
-		s.Status.RestoreSize != nil && s.Status.RestoreSize.Value() == m.bytes
+		value(status.SnapshotHandle) == m.snapshotHandle && m.validSizes(s.Status, status)
+}
+
+func (m member) validSizes(snapshot *snap.VolumeSnapshotStatus, content *snap.VolumeSnapshotContentStatus) bool {
+	if m.fromCapacity {
+		return snapshot.RestoreSize == nil && content.RestoreSize == nil
+	}
+	return value(content.RestoreSize) == m.bytes && snapshot.RestoreSize != nil && snapshot.RestoreSize.Value() == m.bytes
 }

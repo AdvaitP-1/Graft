@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $(hostname) == lima-graft-m0-* && -f /var/tmp/graft-vdev ]] || exit 1
+[[ $# == 0 || ( $# == 1 && ${1:-} == --controller-only ) ]] || exit 2
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 inventory=$(kubectl get pv,pvc,volumesnapshots,volumesnapshotcontents -A -o name)
 [[ -z $inventory ]] || { echo "Expected a disposable M0 guest without volumes" >&2; exit 1; }
@@ -23,6 +24,9 @@ curl -fsSL "$snapshot/deploy/kubernetes/snapshot-controller/setup-snapshot-contr
     sed 's/snapshot-controller:v8.6.0/snapshot-controller:v8.7.0/;s/replicas: 2/replicas: 1/' |
     kubectl apply -f -
 
+kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=120s
+if [[ ${1:-} == --controller-only ]]; then exit 0; fi
+
 for sidecar in attacher/v4.13.0 provisioner/v6.4.0 resizer/v2.3.0; do
     kubectl apply -f "$base/external-$sidecar/deploy/kubernetes/rbac.yaml"
 done
@@ -31,5 +35,4 @@ kubectl apply -f "$hostpath/csi-hostpath-driverinfo.yaml"
 curl -fsSL "$hostpath/csi-hostpath-plugin.yaml" |
     sed 's/hostpathplugin:v1.18.0/hostpathplugin:v1.19.0/' |
     kubectl apply -f -
-kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=120s
 kubectl rollout status statefulset/csi-hostpathplugin --timeout=120s

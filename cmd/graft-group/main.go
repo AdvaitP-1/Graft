@@ -2,13 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AdvaitP-1/Graft/internal/grouprestore"
 	group "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
@@ -18,11 +18,16 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/json"
 )
 
 func main() {
 	timeout := flag.Duration("timeout", 5*time.Minute, "Deadline for group capture and binding. Read a JSON plan from stdin.")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
 	if err := run(os.Stdin, *timeout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -31,13 +36,17 @@ func main() {
 
 func readPlan(input io.Reader) (grouprestore.Plan, error) {
 	var p grouprestore.Plan
-	decoder := json.NewDecoder(input)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&p); err != nil {
+	const maxBytes = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(input, maxBytes+1))
+	if err != nil {
 		return p, err
 	}
-	if decoder.Decode(new(any)) != io.EOF {
-		return p, errors.New("expected one JSON plan")
+	if len(data) > maxBytes || !utf8.Valid(data) {
+		return p, errors.New("expected a UTF-8 plan no larger than 1 MiB")
+	}
+	violations, err := json.UnmarshalStrict(data, &p)
+	if err != nil || len(violations) > 0 {
+		return p, errors.New("expected one JSON plan with unique, recognized fields")
 	}
 	return p, nil
 }

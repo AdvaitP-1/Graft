@@ -120,21 +120,36 @@ func Restore(ctx context.Context, c client.Client, p Plan) (err error) {
 	return nil
 }
 
-func (p Plan) preflight(ctx context.Context, c client.Reader) (string, error) {
+func (p Plan) validate() error {
 	if len(validation.IsDNS1123Label(p.Namespace)) > 0 || len(validation.IsDNS1123Subdomain(p.Name)) > 0 || len(p.Selector) == 0 || len(p.Volumes) < 2 {
-		return "", errors.New("expected a namespace, group name, nonempty selector and at least two volumes")
+		return errors.New("expected a namespace, group name, nonempty selector and at least two volumes")
+	}
+	if len(validation.IsDNS1123Subdomain(p.GroupClass)) > 0 || len(validation.IsDNS1123Subdomain(p.StorageClass)) > 0 {
+		return errors.New("expected named group and storage classes")
 	}
 	if _, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: p.Selector}); err != nil {
-		return "", err
+		return err
 	}
 	seen := map[string]bool{}
+	uids := map[types.UID]bool{}
 	for _, v := range p.Volumes {
+		if v.UID == "" || uids[v.UID] {
+			return errors.New("expected a distinct UID for each source")
+		}
+		uids[v.UID] = true
 		for _, name := range []string{v.Source, v.Target} {
-			if v.UID == "" || seen[name] || len(validation.IsDNS1123Subdomain(name)) > 0 {
-				return "", errors.New("expected unique PVC names and pinned source UIDs")
+			if seen[name] || len(validation.IsDNS1123Subdomain(name)) > 0 {
+				return errors.New("expected unique PVC names and pinned source UIDs")
 			}
 			seen[name] = true
 		}
+	}
+	return nil
+}
+
+func (p Plan) preflight(ctx context.Context, c client.Reader) (string, error) {
+	if err := p.validate(); err != nil {
+		return "", err
 	}
 	var gc group.VolumeGroupSnapshotClass
 	if err := c.Get(ctx, client.ObjectKey{Name: p.GroupClass}, &gc); err != nil {
@@ -163,6 +178,14 @@ func (p Plan) bound(ctx context.Context, c client.Reader, driver string, members
 			return false, err
 		}
 		ref := claim.Spec.DataSource
+		size := claim.Spec.Resources.Requests.Storage()
+		if size == nil || size.Value() < members[v.Source].bytes || value(claim.Spec.VolumeMode) == core.PersistentVolumeBlock {
+			return false, fmt.Errorf("invalid restore size or mode for %s", v.Target)
+		}
+		if source := claim.Spec.DataSourceRef; source != nil && (source.Namespace != nil || value(source.APIGroup) != snap.GroupName ||
+			source.Kind != "VolumeSnapshot" || source.Name != members[v.Source].name) {
+			return false, fmt.Errorf("conflicting restore reference for %s", v.Target)
+		}
 		if claim.UID != targets[v.Target] || claim.DeletionTimestamp != nil || claim.Status.Phase == core.ClaimLost ||
 			value(claim.Spec.StorageClassName) != p.StorageClass || ref == nil || value(ref.APIGroup) != snap.GroupName ||
 			ref.Kind != "VolumeSnapshot" || ref.Name != members[v.Source].name {
@@ -171,10 +194,11 @@ func (p Plan) bound(ctx context.Context, c client.Reader, driver string, members
 		if claim.Status.Phase != core.ClaimBound {
 			return false, nil
 		}
-		handle, err := volumeHandle(ctx, c, &claim, driver)
+		pv, err := boundVolume(ctx, c, &claim, driver)
 		if err != nil {
 			return false, err
 		}
+		handle := pv.Spec.CSI.VolumeHandle
 		if handles[handle] {
 			return false, fmt.Errorf("reused volume for %s", v.Target)
 		}
@@ -187,18 +211,21 @@ func rollback(ctx context.Context, c client.Client, objects []client.Object, run
 	var result error
 	for i := len(objects) - 1; i >= 0; i-- {
 		want := objects[i]
-		got := want.DeepCopyObject().(client.Object)
-		err := c.Get(ctx, client.ObjectKeyFromObject(want), got)
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err == nil && (got.GetLabels()[runLabel] != run || (want.GetUID() != "" && got.GetUID() != want.GetUID())) {
-			continue
-		}
-		if err == nil {
-			uid := got.GetUID()
-			err = client.IgnoreNotFound(c.Delete(ctx, got, client.Preconditions{UID: &uid}))
-		}
+		err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 2*time.Second, true, func(ctx context.Context) (bool, error) {
+			got := want.DeepCopyObject().(client.Object)
+			if err := c.Get(ctx, client.ObjectKeyFromObject(want), got); err != nil {
+				return true, client.IgnoreNotFound(err)
+			}
+			if got.GetLabels()[runLabel] != run || (want.GetUID() != "" && got.GetUID() != want.GetUID()) {
+				return true, nil
+			}
+			uid, version := got.GetUID(), got.GetResourceVersion()
+			err := c.Delete(ctx, got, client.Preconditions{UID: &uid, ResourceVersion: &version})
+			if apierrors.IsConflict(err) {
+				return false, nil
+			}
+			return true, client.IgnoreNotFound(err)
+		})
 		if err != nil {
 			result = errors.Join(result, fmt.Errorf("rollback %s: %w", want.GetName(), err))
 		}

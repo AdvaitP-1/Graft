@@ -79,7 +79,7 @@ func fixture() []client.Object {
 	return objects
 }
 
-func cluster(t *testing.T, objects []client.Object, afterCreate func(client.Object) error) client.Client {
+func cluster(t *testing.T, objects []client.Object, afterCreate func(client.Object) error) client.WithWatch {
 	t.Helper()
 	s := runtime.NewScheme()
 	register := runtime.NewSchemeBuilder(core.AddToScheme, storage.AddToScheme, snap.AddToScheme, group.AddToScheme)
@@ -93,7 +93,13 @@ func cluster(t *testing.T, objects []client.Object, afterCreate func(client.Obje
 			case *group.VolumeGroupSnapshot:
 				o.Status = &group.VolumeGroupSnapshotStatus{ReadyToUse: new(true), BoundVolumeGroupSnapshotContentName: new("content")}
 			case *core.PersistentVolumeClaim:
-				if err := c.Create(ctx, bind(o)); err != nil {
+				pv := bind(o)
+				for _, item := range objects {
+					if sc, ok := item.(*storage.StorageClass); ok {
+						pv.Spec.CSI.Driver = sc.Provisioner
+					}
+				}
+				if err := c.Create(ctx, pv); err != nil {
 					return err
 				}
 			default:
@@ -139,6 +145,12 @@ func TestRejectUnsafeCaptureBeforeRestoring(t *testing.T) {
 			o.(*storage.StorageClass).VolumeBindingMode = new(storage.VolumeBindingWaitForFirstConsumer)
 		}},
 		{"replaced source", "data", func(o client.Object) { o.SetUID("another") }},
+		{"block claim", "wal", func(o client.Object) {
+			o.(*core.PersistentVolumeClaim).Spec.VolumeMode = new(core.PersistentVolumeBlock)
+		}},
+		{"block snapshot", "content-wal", func(o client.Object) {
+			o.(*snap.VolumeSnapshotContent).Spec.SourceVolumeMode = new(core.PersistentVolumeBlock)
+		}},
 		{"wrong PV claim", "pv-wal", func(o client.Object) { o.(*core.PersistentVolume).Spec.ClaimRef.UID = "another" }},
 		{"wrong group", "content", func(o client.Object) {
 			o.(*group.VolumeGroupSnapshotContent).Spec.VolumeGroupSnapshotRef.UID = "another"
@@ -158,25 +170,32 @@ func TestRejectUnsafeCaptureBeforeRestoring(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			objects := fixture()
-			for _, obj := range objects {
-				if obj.GetName() == tt.object {
-					tt.change(obj)
-				}
-			}
-			c := cluster(t, objects, func(o client.Object) error {
-				if _, ok := o.(*core.PersistentVolumeClaim); ok {
-					t.Fatalf("created %s on invalid capture", o.GetName())
-				}
-				return nil
-			})
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			if err := Restore(ctx, c, plan()); err == nil || errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("expected rejection, got %v", err)
-			}
-			assertGone(t, c)
+			assertCaptureRejected(t, objects, tt.object, tt.change)
 		})
 	}
+}
+
+func assertCaptureRejected(t *testing.T, objects []client.Object, name string, change func(client.Object)) {
+	t.Helper()
+	if change != nil {
+		for _, obj := range objects {
+			if obj.GetName() == name {
+				change(obj)
+			}
+		}
+	}
+	c := cluster(t, objects, func(obj client.Object) error {
+		if _, ok := obj.(*core.PersistentVolumeClaim); ok {
+			t.Fatalf("restored %s on invalid capture", obj.GetName())
+		}
+		return nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := Restore(ctx, c, plan()); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected rejection, got %v", err)
+	}
+	assertGone(t, c)
 }
 
 func assertGone(t *testing.T, c client.Client) {
@@ -247,5 +266,175 @@ func TestRollbackPreservesForeignClaim(t *testing.T) {
 	}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: "copy-data"}, &claim); !apierrors.IsNotFound(err) {
 		t.Fatalf("partial restore survived: %v", err)
+	}
+}
+
+func TestRejectInvalidPlanBeforeDiscovery(t *testing.T) {
+	for name, change := range map[string]func(*Plan){
+		"duplicate UID":         func(p *Plan) { p.Volumes[1].UID = p.Volumes[0].UID },
+		"missing UID":           func(p *Plan) { p.Volumes[0].UID = "" },
+		"duplicate name":        func(p *Plan) { p.Volumes[1].Target = p.Volumes[0].Source },
+		"empty selector":        func(p *Plan) { p.Selector = nil },
+		"invalid storage class": func(p *Plan) { p.StorageClass = "other/class" },
+		"missing group class":   func(p *Plan) { p.GroupClass = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := plan()
+			change(&p)
+			if err := p.validate(); err == nil {
+				t.Fatal("invalid plan accepted")
+			}
+		})
+	}
+}
+
+func TestRejectMutatedRestoreBindings(t *testing.T) {
+	for name, change := range map[string]func(*core.PersistentVolumeClaim){
+		"undersized": func(c *core.PersistentVolumeClaim) {
+			c.Spec.Resources.Requests[core.ResourceStorage] = resource.MustParse("1Mi")
+		},
+		"block": func(c *core.PersistentVolumeClaim) { c.Spec.VolumeMode = new(core.PersistentVolumeBlock) },
+		"different source": func(c *core.PersistentVolumeClaim) {
+			c.Spec.DataSourceRef = &core.TypedObjectReference{APIGroup: new(snap.GroupName), Kind: "VolumeSnapshot", Name: "member-data"}
+		},
+		"cross namespace": func(c *core.PersistentVolumeClaim) {
+			c.Spec.DataSourceRef = &core.TypedObjectReference{APIGroup: new(snap.GroupName), Kind: "VolumeSnapshot", Name: "member-wal", Namespace: new("other")}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var c client.Client
+			c = cluster(t, fixture(), func(obj client.Object) error {
+				if obj.GetName() == "copy-wal" {
+					change(obj.(*core.PersistentVolumeClaim))
+					if err := c.Update(t.Context(), obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := Restore(ctx, c, plan()); err == nil || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected invalid binding rejection, got %v", err)
+			}
+			assertGone(t, c)
+		})
+	}
+}
+
+func TestRollbackRechecksOwnershipAfterConflict(t *testing.T) {
+	for name, preserve := range map[string]bool{"label removed": true, "status changed": false} {
+		t.Run(name, func(t *testing.T) {
+			claim := &core.PersistentVolumeClaim{ObjectMeta: object("ingest", "copy-data")}
+			claim.Labels = map[string]string{runLabel: "run"}
+			base := cluster(t, []client.Object{claim}, nil)
+			attempts := 0
+			c := interceptor.NewClient(base, interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					conditions := new(client.DeleteOptions).ApplyOptions(opts).Preconditions
+					if conditions == nil || value(conditions.UID) != claim.UID || value(conditions.ResourceVersion) != obj.GetResourceVersion() {
+						t.Fatal("missing rollback preconditions")
+					}
+					attempts++
+					if attempts == 1 {
+						if preserve {
+							obj.SetLabels(nil)
+							if err := c.Update(ctx, obj); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return apierrors.NewConflict(core.Resource("persistentvolumeclaims"), obj.GetName(), errors.New("changed"))
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			if err := rollback(t.Context(), c, []client.Object{claim}, "run"); err != nil {
+				t.Fatal(err)
+			}
+			err := c.Get(t.Context(), client.ObjectKeyFromObject(claim), &core.PersistentVolumeClaim{})
+			if (preserve && err != nil) || (!preserve && !apierrors.IsNotFound(err)) {
+				t.Fatalf("unexpected rollback result: %v", err)
+			}
+		})
+	}
+}
+
+func withoutSizes(driver string) []client.Object {
+	objects := fixture()
+	capacity := func(name string) core.ResourceList {
+		size := "2Gi"
+		if name == "wal" {
+			size = "1Gi"
+		}
+		return core.ResourceList{core.ResourceStorage: resource.MustParse(size)}
+	}
+	for _, o := range objects {
+		switch item := o.(type) {
+		case *group.VolumeGroupSnapshotClass:
+			item.Driver = driver
+		case *storage.StorageClass:
+			item.Provisioner = driver
+		case *group.VolumeGroupSnapshotContent:
+			item.Spec.Driver = driver
+			for i := range item.Status.VolumeSnapshotInfoList {
+				item.Status.VolumeSnapshotInfoList[i].RestoreSize = nil
+			}
+		case *snap.VolumeSnapshot:
+			item.Status.RestoreSize = nil
+		case *snap.VolumeSnapshotContent:
+			item.Spec.Driver = driver
+			item.Status.RestoreSize = nil
+		case *core.PersistentVolume:
+			item.Spec.CSI.Driver = driver
+			item.Spec.Capacity = capacity(item.Spec.ClaimRef.Name)
+		case *core.PersistentVolumeClaim:
+			item.Status.Capacity = capacity(item.Name)
+		}
+	}
+	return objects
+}
+
+func TestLonghornUsesVerifiedCapacityWhenAllSizesAreAbsent(t *testing.T) {
+	c := cluster(t, withoutSizes(longhornDriver), nil)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	p := plan()
+	if err := Restore(ctx, c, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range p.Volumes {
+		var pvc core.PersistentVolumeClaim
+		if err := c.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: v.Target}, &pvc); err != nil {
+			t.Fatal(err)
+		}
+		if pvc.Spec.Resources.Requests.Storage().Value() != map[string]int64{"data": 2 << 30, "wal": 1 << 30}[v.Source] {
+			t.Fatalf("wrong size for %s", v.Target)
+		}
+	}
+}
+
+func TestRejectUnverifiedRestoreSizes(t *testing.T) {
+	for _, tt := range []struct {
+		name, driver, object string
+		change               func(client.Object)
+	}{
+		{"unknown driver", driver, "", nil},
+		{"missing claim capacity", longhornDriver, "wal", func(o client.Object) { o.(*core.PersistentVolumeClaim).Status.Capacity = nil }},
+		{"missing PV capacity", longhornDriver, "pv-wal", func(o client.Object) { o.(*core.PersistentVolume).Spec.Capacity = nil }},
+		{"different capacities", longhornDriver, "pv-wal", func(o client.Object) {
+			o.(*core.PersistentVolume).Spec.Capacity[core.ResourceStorage] = resource.MustParse("2Gi")
+		}},
+		{"partial group sizes", longhornDriver, "content", func(o client.Object) {
+			o.(*group.VolumeGroupSnapshotContent).Status.VolumeSnapshotInfoList[1].RestoreSize = new(int64(2 << 30))
+		}},
+		{"partial snapshot sizes", longhornDriver, "member-wal", func(o client.Object) {
+			o.(*snap.VolumeSnapshot).Status.RestoreSize = resource.NewQuantity(2<<30, resource.BinarySI)
+		}},
+		{"partial content sizes", longhornDriver, "content-wal", func(o client.Object) { o.(*snap.VolumeSnapshotContent).Status.RestoreSize = new(int64(2 << 30)) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			objects := withoutSizes(tt.driver)
+			assertCaptureRejected(t, objects, tt.object, tt.change)
+		})
 	}
 }

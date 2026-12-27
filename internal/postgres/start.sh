@@ -23,10 +23,13 @@ chmod 0600 "$work/server.key"
 if [ ! -e .graft-ready ]; then
     if [ ! -e .graft-pending ]; then
         LC_ALL=C pg_controldata | grep -Eq '^Database cluster state:[[:space:]]+shut down$' || reject "source must be cleanly stopped"
-        cp "$credentials/ca.crt" .graft-new
+        # PostgreSQL does not flush this identity file with its WAL.
+        cp -f "$credentials/ca.crt" .graft-new
+        sync .graft-new
         mv .graft-new .graft-pending
     fi
     cmp -s .graft-pending "$credentials/ca.crt" || reject "wrong branch identity"
+    sync .
 
     echo 'local postgres postgres peer' > "$work/pg_hba.conf"
     pg_ctl -w -t 30 -o "-c config_file=$work/postgresql.conf -c hba_file=$work/pg_hba.conf -c listen_addresses= -k $work" start
@@ -78,6 +81,7 @@ SQL
     mv .graft-pending .graft-ready
 fi
 cmp -s .graft-ready "$credentials/ca.crt" || reject "wrong branch identity"
+sync .
 
 echo 'hostssl postgres graft all scram-sha-256' > "$work/pg_hba.conf"
 exec postgres -c config_file="$work/postgresql.conf" -c hba_file="$work/pg_hba.conf" \

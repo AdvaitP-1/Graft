@@ -3,6 +3,11 @@ set -euo pipefail
 source tools/m1/guest.sh
 : "${PG_IMAGE:?provide the pinned PostgreSQL image}"
 
+class=${GRAFT_SEED_CLASS:-graft-zfs}
+case "$class" in
+    graft-zfs|graft-ha) ;;
+    *) fail "unsupported fixture storage class" ;;
+esac
 size=${GRAFT_SCALE_GIB:-0}
 case "$size" in
     0) capacity=2 ;;
@@ -15,7 +20,7 @@ kind: PersistentVolumeClaim
 metadata:
   name: seed
 spec:
-  storageClassName: graft-zfs
+  storageClassName: $class
   accessModes: [ReadWriteOnce]
   resources:
     requests:
@@ -69,17 +74,19 @@ fi
 runtime exec seed -- sh -ec 'kill -INT 1'
 runtime wait --for=jsonpath='{.status.phase}'=Succeeded pod/seed --timeout=60s
 runtime delete pod/seed --timeout=60s
-runtime create -f - <<'EOF_SNAPSHOT'
+runtime create -f - <<EOF_SNAPSHOT
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshot
 metadata:
   name: golden
 spec:
-  volumeSnapshotClassName: graft-zfs
+  volumeSnapshotClassName: $class
   source:
     persistentVolumeClaimName: seed
 EOF_SNAPSHOT
-runtime wait --for=jsonpath='{.status.readyToUse}'=true volumesnapshot/golden --timeout=90s
+runtime wait --for=jsonpath='{.status.readyToUse}'=true volumesnapshot/golden --timeout=180s
+restore_size=$(runtime get volumesnapshot golden -o jsonpath='{.status.restoreSize}')
+[[ -n $restore_size && $restore_size != 0 ]] || fail "$class snapshot has no restore size"
 runtime create -f - <<EOF_TEMPLATE
 apiVersion: graft.dev/v1alpha1
 kind: DatabaseTemplate
@@ -88,6 +95,6 @@ metadata:
 spec:
   snapshotRef: golden
   snapshotUID: $(runtime get volumesnapshot/golden -o jsonpath='{.metadata.uid}')
-  storageClassName: graft-zfs
+  storageClassName: $class
   engine: postgres
 EOF_TEMPLATE

@@ -56,3 +56,11 @@ pressure:
 
 workloads:
 	@bash tools/lab.sh workloads
+
+.PHONY: m3 test-helm
+m3:
+	@bash tools/lab.sh m3
+
+test-helm:
+	helm lint --strict --kube-version 1.36.0 --set team=alpha -n graft-alpha-system charts/graft
+	go test -count=1 -tags helm ./tools/helm

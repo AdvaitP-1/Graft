@@ -24,7 +24,36 @@ The [masking policy](tools/m2/policy.json) explicitly lists every supported colu
 
 The optional [group restore lab](docs/group-restore.md) uses a separate guest and CSI driver. Single-volume branches require no group snapshot APIs.
 
-## Request a branch
+## Try two teams
+
+```sh
+make m3
+```
+
+The [two-team lab](tools/m3/README.md) installs two Helm releases in one disposable VM. It uses short-lived requester credentials to create two branches named `pr-412`, runs a separate migration in each and checks that neither team can reach the other's database. It also replays synthetic GitHub events against the real CLI and cluster. No GitHub account is needed.
+
+## Request a branch with the CLI
+
+After a platform operator [installs the chart](docs/installation.md), approves a synthetic template and checks the [team policy](docs/policy.md), use a kubeconfig for the team's requester. This example uses Bash and jq.
+
+```bash
+set -euo pipefail
+go install ./cmd/graft
+ns=graft-alpha-preview
+branch=$(graft create pr-412 --namespace "$ns" --template main-pg --request-id billing:412 --output json)
+uid=$(jq -er '.uid | select(length > 0)' <<<"$branch")
+graft wait pr-412 --namespace "$ns" --uid "$uid"
+```
+
+The [CLI](docs/cli.md) returns the endpoint and Secret name. A trusted deployment controller can mount that Secret in a client Pod labeled `graft.dev/client` with the branch UID in the preview namespace. Keep the UID for cleanup.
+
+```bash
+graft delete pr-412 --namespace "$ns" --uid "$uid" --request-id billing:412
+```
+
+For automation, see the [GitHub workflow example](examples/github-action/README.md). It requires a dedicated runner restricted to the reviewed workflow. Anyone with the team requester identity can manage all branches in that team. Use separate installations for mutually untrusted repositories.
+
+## Request a branch in the original demo
 
 The demo installs the operator and prepares a template called `main-pg`. In a lab with that setup, the [example request](examples/branch.yaml) creates a two-hour branch.
 
@@ -44,6 +73,8 @@ Read the [operator guide](tools/m1/README.md) for the client Secret, TLS configu
 | `make test` | Go vet and race-enabled unit tests without a cluster |
 | `make envtest` | CRD defaults, validation and status behavior on a local API server and etcd |
 | `make generate manifests` | Regenerates Go deep copies and CRDs for review |
+| `make test-helm` | Chart lint, rendered RBAC, admission settings and isolation tests with Helm 3.19.4 |
+| `make m3` | Two Helm releases, live migrations, quota enforcement, upgrade, PR events and ordered teardown |
 | `make test-postgres` | Importer and restored-data checks with local `initdb` and `pg_ctl` on PATH |
 | `make m2` | Refresh and revoke managed snapshots in a fresh VM |
 | `make m2-group` | Optional CSI group capture, partial rollback and split WAL restore |

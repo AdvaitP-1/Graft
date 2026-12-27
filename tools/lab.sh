@@ -4,12 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 lab=${1:-m1}
 programs=(manager)
+files=(config examples tools)
 disk=32
 pool=small
 size=0
 limit=10m
 case "$lab" in
     m1|namespace|pressure) ;;
+    m3) programs+=(graft); files+=(charts); limit=20m ;;
     m2) programs+=(graft-import graft-refresh) ;;
     group-restore) programs=(graft-group) ;;
     longhorn) programs=(graft-group); disk=40; limit=20m ;;
@@ -22,7 +24,7 @@ case "$lab" in
             *) echo "GRAFT_SCALE_GIB must be 1, 10 or 50" >&2; exit 1 ;;
         esac
         ;;
-    *) echo "Expected m1, namespace, pressure, m2, group-restore, longhorn, workloads or scale" >&2; exit 1 ;;
+    *) echo "Expected m1, namespace, pressure, m2, m3, group-restore, longhorn, workloads or scale" >&2; exit 1 ;;
 esac
 rounds=${GRAFT_WORKLOAD_ROUNDS:-10}
 if [[ $lab == workloads ]]; then
@@ -67,7 +69,7 @@ if [[ $lab != longhorn ]]; then
     "${guest[@]}" sudo kubectl create -f - <tools/m0/classes.yaml
 fi
 "${guest[@]}" sudo mkdir graft-lab
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - config examples tools -C "$work" "${programs[@]}" |
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - "${files[@]}" -C "$work" "${programs[@]}" |
     "${guest[@]}" sudo tar --exclude='._*' --no-same-owner -xf - -C graft-lab
 if [[ $lab == group-restore ]]; then
     "${guest[@]}" sudo timeout 10m bash -ec 'cd graft-lab; bash tools/group-restore/install.sh; bash tools/group-restore/check.sh'

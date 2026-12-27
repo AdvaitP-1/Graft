@@ -3,7 +3,7 @@
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 
 preview() { kubectl -n graft-preview "$@"; }
-runtime() { kubectl -n graft-db "$@"; }
+runtime() { kubectl -n "${GRAFT_RUNTIME_NAMESPACE:-graft-db}" "$@"; }
 system() { kubectl -n graft-system "$@"; }
 fail() { echo "M1 check failed: $*" >&2; exit 1; }
 

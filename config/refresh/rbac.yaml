@@ -21,7 +21,7 @@ rules:
     verbs: [get, create, delete]
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
-    verbs: [list]
+    verbs: [list, patch]
   - apiGroups: [""]
     resources: [services]
     verbs: [get, delete]
@@ -56,6 +56,28 @@ kind: RoleBinding
 metadata:
   name: graft-refresh
   namespace: graft-preview
+subjects:
+  - {kind: ServiceAccount, name: graft-refresh, namespace: graft-system}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: graft-refresh
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: graft-refresh
+  namespace: openebs
+rules:
+  - apiGroups: [zfs.openebs.io]
+    resources: [zfssnapshots]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-refresh
+  namespace: openebs
 subjects:
   - {kind: ServiceAccount, name: graft-refresh, namespace: graft-system}
 roleRef:

@@ -16,6 +16,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+func (b build) owned(obj client.Object, check bool, expectedUID string) bool {
+	expected := b.metadata(check)
+	labels := obj.GetLabels()
+	return obj.GetUID() != "" && obj.GetResourceVersion() != "" &&
+		labels[templateLabel] == expected.Labels[templateLabel] && labels[stageLabel] == expected.Labels[stageLabel] &&
+		(expectedUID == "" || string(obj.GetUID()) == expectedUID)
+}
+
 func (b build) remove(ctx context.Context, obj client.Object, check bool, expectedUID string) error {
 	meta := b.metadata(check)
 	key := client.ObjectKey{Namespace: meta.Namespace, Name: meta.Name}
@@ -24,9 +32,7 @@ func (b build) remove(ctx context.Context, obj client.Object, check bool, expect
 			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 		}
 		uid, version := obj.GetUID(), obj.GetResourceVersion()
-		labels := obj.GetLabels()
-		if uid == "" || labels[templateLabel] != meta.Labels[templateLabel] || labels[stageLabel] != meta.Labels[stageLabel] ||
-			expectedUID != "" && string(uid) != expectedUID {
+		if !b.owned(obj, check, expectedUID) {
 			return false, fmt.Errorf("refusing to remove foreign %T %s", obj, key)
 		}
 		expectedUID = string(uid)
@@ -46,14 +52,24 @@ func (b build) destroy(ctx context.Context) error {
 	}{
 		{&core.Pod{}, true, b.verifyUID}, {&core.Pod{}, false, b.importUID},
 		{&core.PersistentVolumeClaim{}, true, b.restoreUID},
-		{&snapshot.VolumeSnapshot{}, false, b.snapshotUID},
-		{&core.PersistentVolumeClaim{}, false, b.baseUID},
 	} {
 		if err := b.remove(ctx, item.object, item.check, item.uid); err != nil {
 			return err
 		}
 	}
-	return nil
+	barrier, err := b.snapshotBarrier(ctx)
+	if err != nil {
+		return err
+	}
+	if err := b.remove(ctx, &snapshot.VolumeSnapshot{}, false, b.snapshotUID); err != nil {
+		return err
+	}
+	if barrier.Name != "" {
+		if err := b.waitForReclamation(ctx, barrier); err != nil {
+			return err
+		}
+	}
+	return b.remove(ctx, &core.PersistentVolumeClaim{}, false, b.baseUID)
 }
 
 // Collect retains the source PVC with its snapshot until the last pinned branch is gone.

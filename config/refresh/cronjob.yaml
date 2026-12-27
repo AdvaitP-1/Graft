@@ -29,7 +29,7 @@ spec:
               image: localhost/graft-refresh:m2
               imagePullPolicy: IfNotPresent
               command: ["/graft-refresh"]
-              args: ["--template=masked-pg"]
+              args: ["--template=masked-pg", "--zfs-namespace=openebs"]
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

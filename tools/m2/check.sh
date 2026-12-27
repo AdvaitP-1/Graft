@@ -132,29 +132,79 @@ fail_job reject-canary --checks=graft-negative
 [[ $(system logs job/reject-canary) == *'verify: worker failed'* ]] || fail 'canary test never reached verification'
 [[ $(head_uid) == "$first" ]] || fail 'rejected volume became active'
 
+storage_inventory() {
+    kubectl get pv,volumesnapshotcontents,zfsvolumes,zfssnapshots -A -o name || return 1
+    zfs list -H -t all -o name -r graft
+}
+
+hold_snapshot() {
+    runtime create -f - <<YAML
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: delayed-clone
+spec:
+  storageClassName: graft-zfs
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: $1
+YAML
+    runtime wait --for=jsonpath='{.status.phase}'=Bound pvc/delayed-clone --timeout=45s
+}
+
+release_snapshot() {
+    local candidate=$1 snapshot=$2 record
+    runtime wait --for=delete "volumesnapshot/$candidate" --timeout=45s
+    kubectl -n openebs get "zfssnapshot/$snapshot" -o name
+    record=$(runtime get "pvc/$candidate" -o jsonpath='{.metadata.annotations.graft\.dev/zfs-snapshot} {.metadata.deletionTimestamp}')
+    [[ $record == "openebs/$snapshot " ]] || fail 'source release started while the snapshot had a dependent clone'
+    runtime delete pvc delayed-clone --timeout=45s
+    echo "Source retained until the dependent clone was released"
+}
+
 interrupt_refresh() {
-    local stage=$1 worker candidate deadline=$((SECONDS + 75))
+    local stage=$1 job=${2:-interrupt-$1} worker candidate snapshot baseline current remaining deadline=$((SECONDS + 75))
+    baseline=$(storage_inventory | sort)
     echo "Interrupting the $stage worker before publication"
-    launch "interrupt-$stage" --checks=release-checks
+    launch "$job" --checks=release-checks
     while true; do
         worker=$(runtime get pod -l "graft.dev/refresh-stage=$stage" -o name)
         if [[ -n $worker ]]; then break; fi
         (( SECONDS < deadline )) || fail "no $stage worker"
         sleep 0.25
     done
-    runtime delete "$worker" --timeout=45s
-    await_job "interrupt-$stage" Failed
-    [[ $(head_uid) == "$first" ]] || fail "interrupted $stage replaced the approved generation"
-    check_pin masked-a "$first"
     candidate=${worker#pod/}
     candidate=${candidate%-check}
+    if [[ $job == interrupt-dependent ]]; then
+        snapshot=snapshot-$(runtime get "volumesnapshot/$candidate" -o jsonpath='{.metadata.uid}')
+        hold_snapshot "$candidate"
+    fi
+    runtime delete "$worker" --timeout=45s
+    if [[ $job == interrupt-dependent ]]; then release_snapshot "$candidate" "$snapshot"; fi
+    await_job "$job" Failed
+    [[ $(head_uid) == "$first" ]] || fail "interrupted $stage replaced the approved generation"
+    check_pin masked-a "$first"
     assert_empty runtime get pods -l graft.dev/template-uid
     assert_empty runtime get "pvc/$candidate" "pvc/$candidate-check" "volumesnapshot/$candidate" --ignore-not-found
+    deadline=$((SECONDS + 60))
+    while true; do
+        current=$(storage_inventory | sort)
+        remaining=$(comm -13 <(echo "$baseline") <(echo "$current"))
+        [[ -z $remaining ]] && break
+        (( SECONDS < deadline )) || fail "interrupted $stage left storage: $remaining"
+        sleep 1
+    done
     echo "Interrupted $stage kept the approved generation and released candidate storage"
 }
 
 interrupt_refresh build
 interrupt_refresh verify
+interrupt_refresh verify interrupt-dependent
 
 echo "Racing two verified candidates for one publication"
 # Hold both restores before verification so both jobs use the same template version.

@@ -54,6 +54,7 @@ func run(ctx context.Context) error {
 	flag.StringVar(&r.SourceSecret, "source-secret", "graft-source", "Secret containing source.dsn")
 	flag.StringVar(&r.Checks, "checks", "", "optional ConfigMap containing a synthetic canary")
 	flag.StringVar(&r.SnapshotClass, "snapshot-class", "graft-zfs", "VolumeSnapshotClass name")
+	flag.StringVar(&r.ZFSNamespace, "zfs-namespace", "", "wait for OpenEBS ZFS snapshot reclamation in this namespace")
 	flag.StringVar(&r.ImportImage, "import-image", "localhost/graft-import:m2", "importer image")
 	flag.DurationVar(&r.FreshFor, "fresh-for", 48*time.Hour, "maximum age for new pins")
 	flag.Parse()

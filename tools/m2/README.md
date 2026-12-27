@@ -37,12 +37,16 @@ Use the same trusted service account and arguments as the CronJob when running t
 kubectl -n graft-db get databasetemplate masked-pg -o yaml
 kubectl -n graft-preview get databasebranches -o custom-columns=NAME:.metadata.name,SNAPSHOT:.status.snapshotUID
 graft-refresh --template=masked-pg --action=revoke --uid="$SNAPSHOT_UID"
-graft-refresh --template=masked-pg --action=collect
+graft-refresh --template=masked-pg --action=collect --zfs-namespace=openebs
 ```
 
 Revocation first blocks new pins. The Job waits for the Services and writer Pods of matching branches to disappear, even if the manager is offline. The manager watches template updates and removes the remaining credentials, branch objects and storage. Retry the same UID while its history entry exists if the Job is interrupted. Inspect both the Job result and runtime inventories. An API deletion cannot prove that a process on an unreachable node has stopped. During an incident, suspend refreshes, restrict network access and revoke every affected UID. Publishing a replacement leaves older branches usable.
 
 Collection runs before each refresh. It keeps the current snapshot and its base PVC, plus older generations while a branch is pinned. It counts terminating requests. If a publisher receives an ambiguous API response, it leaves the candidate intact for a later sweep. Unreferenced build volumes older than 40 minutes are eligible for cleanup. A stopped scheduler requires an explicit collection run. History is bounded at 128 records with room reserved to revoke the head.
+
+The lab CronJob enables `--zfs-namespace=openebs` for OpenEBS ZFS LocalPV. Pass the same flag to manual refresh and collection jobs. The driver can acknowledge snapshot deletion before its dependent clones have disappeared. The coordinator verifies the `snapshot-<VolumeSnapshot UID>` backend object against the source PV, records its namespace and name on the source claim and waits up to a minute for the driver to remove it before releasing that claim. This uses the lab snapshot naming convention. Other drivers can omit the flag.
+
+The [refresh permissions](../../config/refresh/rbac.yaml) allow the coordinator to patch runtime PVCs and get individual ZFSSnapshot objects in the driver namespace. It cannot list or modify backend snapshots. If reclamation times out, keep the source PVC and its `graft.dev/zfs-snapshot` annotation intact. Inspect the driver and dependent clones, then retry collection after the orphan eligibility window. Never remove driver finalizers to accelerate cleanup.
 
 Before uninstalling, suspend the schedule, finish or cancel outstanding Jobs, drain branch requests, revoke any remaining active generation and collect. Confirm the previous list and storage inventories are empty before removing templates, namespaces, roles or CRDs. The cleanup lookup depends on the template UID.
 

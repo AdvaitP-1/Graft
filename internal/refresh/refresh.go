@@ -26,6 +26,7 @@ type Runner struct {
 	PreviewNamespace string
 	Size             resource.Quantity
 	SnapshotClass    string
+	ZFSNamespace     string
 	SourceSecret     string
 	Policy           string
 	Checks           string

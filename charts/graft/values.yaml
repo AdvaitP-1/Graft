@@ -1,0 +1,11 @@
+team: ""
+image: localhost/graft-manager:m3
+storageClassName: graft-zfs
+requesterEnabled: false
+policy:
+  templates: [main-pg]
+  maxTTL: 2h
+  maxBranches: 10
+  storage: 32Gi
+  cpu: "4"
+  memory: 8Gi

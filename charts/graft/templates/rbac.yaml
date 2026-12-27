@@ -1,0 +1,133 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: graft-manager
+  namespace: graft-{{ .Values.team }}-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: graft-manager
+  namespace: graft-{{ .Values.team }}-preview
+rules:
+  - apiGroups: [graft.dev]
+    resources: [databasebranches]
+    verbs: [delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: graft-{{ .Values.team }}-preview-manager
+rules:
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    resourceNames: [graft-manager-cleanup]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [graft.dev]
+    resources: [databasebranches]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [graft.dev]
+    resources: [databasebranches/status, databasebranches/finalizers]
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager-cleanup
+  namespace: graft-{{ .Values.team }}-preview
+  finalizers: [graft.dev/preview-cleanup]
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-{{ .Values.team }}-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: graft-{{ .Values.team }}-preview-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager
+  namespace: graft-{{ .Values.team }}-preview
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-{{ .Values.team }}-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: graft-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: graft-manager
+  namespace: graft-{{ .Values.team }}-db
+rules:
+  - apiGroups: [graft.dev]
+    resources: [databasetemplates]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims, pods, services, secrets]
+    verbs: [get, create, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager
+  namespace: graft-{{ .Values.team }}-db
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-{{ .Values.team }}-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: graft-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: graft-manager
+  namespace: graft-{{ .Values.team }}-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [graft-manager]
+    verbs: [get, update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager
+  namespace: graft-{{ .Values.team }}-system
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-{{ .Values.team }}-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: graft-manager

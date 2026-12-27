@@ -1,0 +1,36 @@
+{{- $team := .Values.team -}}
+{{- if or (ne .Release.Name $team) (ne .Release.Namespace (printf "graft-%s-system" $team)) -}}
+  {{- fail "use the team name as the Helm release name and graft-TEAM-system as its namespace" -}}
+{{- end -}}
+
+{{- $ttl := .Values.policy.maxTTL -}}
+{{- $units := dict "s" 1 "m" 60 "h" 3600 -}}
+{{- $unit := regexFind "[smh]$" $ttl -}}
+{{- $seconds := mul (atoi (trimSuffix $unit $ttl)) (get $units $unit) -}}
+{{- if or (lt $seconds 10) (gt $seconds 86400) -}}
+  {{- fail "policy.maxTTL must be between 10s and 24h" -}}
+{{- end -}}
+
+{{- /* Offline renders cannot inspect cluster prerequisites. */ -}}
+{{- if lookup "v1" "Namespace" "" "kube-system" -}}
+  {{- range $name := list "databasebranches.graft.dev" "databasetemplates.graft.dev" "volumesnapshots.snapshot.storage.k8s.io" "volumesnapshotclasses.snapshot.storage.k8s.io" -}}
+    {{- if not (lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" $name) -}}
+      {{- fail (printf "install the %s CRD first" $name) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $name := .Values.storageClassName -}}
+  {{- $class := lookup "storage.k8s.io/v1" "StorageClass" "" $name -}}
+  {{- $snapshot := lookup "snapshot.storage.k8s.io/v1" "VolumeSnapshotClass" "" $name -}}
+  {{- if or (ne $class.provisioner "zfs.csi.openebs.io") (ne $class.reclaimPolicy "Delete") -}}
+    {{- fail (printf "require OpenEBS ZFS StorageClass %s with reclaimPolicy Delete" $name) -}}
+  {{- end -}}
+  {{- if or (ne $snapshot.driver "zfs.csi.openebs.io") (ne $snapshot.deletionPolicy "Delete") -}}
+    {{- fail (printf "require OpenEBS ZFS VolumeSnapshotClass %s with deletionPolicy Delete" $name) -}}
+  {{- end -}}
+  {{- $runtime := printf "graft-%s-db" $team -}}
+  {{- range (lookup "graft.dev/v1alpha1" "DatabaseTemplate" $runtime "").items -}}
+    {{- if ne .spec.storageClassName $name -}}
+      {{- fail (printf "DatabaseTemplate %s must use StorageClass %s" .metadata.name $name) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}

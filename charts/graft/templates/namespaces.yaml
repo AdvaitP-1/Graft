@@ -1,0 +1,9 @@
+{{- range $suffix := list "preview" "db" }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: graft-{{ $.Values.team }}-{{ $suffix }}
+  annotations:
+    helm.sh/resource-policy: keep
+{{- end }}

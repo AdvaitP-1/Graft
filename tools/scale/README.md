@@ -4,6 +4,17 @@ Run `make scale` on a host that can run [the demo](../m1/README.md). Use an idle
 
 The default inserts 1 GiB of payload in addition to the ordinary fixture. Each row has a 1 KiB body stored inline without PostgreSQL or ZFS compression. The database size also includes row, page and index overhead. For a larger trial use `GRAFT_SCALE_GIB=10 make scale` or `GRAFT_SCALE_GIB=50 make scale`. These sizes use a 112 GiB sparse guest disk with an 84 GiB pool. Allow space for the full disk and separate headroom on the host. The larger trials have a one-hour guest timeout.
 
+## Capture a 50 GiB run
+
+Run these commands from the repository root. Keep a separate log per trial.
+
+```sh
+GRAFT_SCALE_GIB=50 make scale > scale-50.log 2>&1 &&
+    go run ./tools/scale/report -gib 50 scale-50.log
+```
+
+The fixture inserts 52,428,800 rows into a 64 GiB claim. The report reads the log locally, checks that the source and ten distinct clones are large enough for the requested payload, verifies a shared snapshot origin and rejects any clone whose private allocation equals or exceeds the source database size. It requires successful quota, connection, isolation and cleanup checks. It emits JSON with the database size, all ten readiness observations and the sum of the clones’ private allocations before client queries. Use `-gib 1` or `-gib 10` with the corresponding log for smaller trials.
+
 ## What counts as a pass
 
 1. The requester can create and delete branch requests but cannot patch their status, use another team's namespace, read Secrets, create Pods or publish a template. The independent managers cannot access the other team's protected resources.
@@ -21,11 +32,12 @@ The limit counts requests in a single namespace including pending and terminatin
 
 ## Reference runs
 
-Two single-node trials used four virtual CPUs, 8 GiB of RAM, K3s 1.36.8, PostgreSQL 18.7 and OpenEBS ZFS LocalPV 2.11.2 on Linux arm64. Both admitted ten of 100 requests, rejected 90 on quota, passed all ten authenticated queries and reclaimed storage.
+The reference runs used four virtual CPUs, 8 GiB of RAM, K3s 1.36.8, PostgreSQL 18.7 and OpenEBS ZFS LocalPV 2.11.2 on Linux arm64. Each admitted ten of 100 requests, rejected 90 on quota, passed all ten authenticated queries and reclaimed storage.
 
 | Synthetic payload | Database bytes before shutdown | Creation to Ready across ten branches | Sum of ZFS used bytes for ten clones |
 | --- | ---: | ---: | ---: |
 | 1 GiB | 1,266,652,863 | 3–5 s | 9,584,640 |
 | 10 GiB | 12,525,557,439 | 2–4 s | 9,953,280 |
+| 50 GiB | 62,565,054,143 | 4–7 s | 10,194,944 |
 
-These are individual runs with warm images and different host loads. The faster result on the larger trial does not establish a relationship between payload size and latency. The allocation sample excludes the shared source and precedes client queries and migrations. Measure write-heavy workloads separately.
+The 50 GiB run includes the branch identity flushes added after the worker recovery test. The 1 and 10 GiB results predate that change. All three runs used warm images and different host loads. The samples cannot establish a relationship between payload size and latency. The allocation sample excludes the shared source and precedes client queries and migrations. Measure write-heavy workloads separately.

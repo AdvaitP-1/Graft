@@ -6,6 +6,8 @@ import (
 
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -28,6 +30,7 @@ func WatchOptions(preview, runtime string) (cache.Options, error) {
 		ReaderFailOnMissingInformer: true,
 		DefaultNamespaces:           map[string]cache.Config{preview: {}},
 		ByObject: map[client.Object]cache.ByObject{
+			&rbacv1.RoleBinding{}:     {Namespaces: map[string]cache.Config{preview: {}}, Field: fields.OneTermEqualSelector("metadata.name", cleanupBinding)},
 			&graft.DatabaseTemplate{}: {Namespaces: map[string]cache.Config{runtime: {}}},
 			&corev1.Pod{}:             {Namespaces: map[string]cache.Config{runtime: {}}, Label: writers},
 		},
@@ -40,6 +43,11 @@ func (r *Reconciler) Setup(ctx context.Context, mgr ctrl.Manager, preview string
 		return err
 	}
 	if err := index.IndexField(ctx, &graft.DatabaseBranch{}, uidIndex, byUID); err != nil {
+		return err
+	}
+	if err := ctrl.NewControllerManagedBy(mgr).
+		For(&rbacv1.RoleBinding{}).
+		Complete(&bindingReconciler{Client: r.Client, preview: preview}); err != nil {
 		return err
 	}
 	enqueue := handler.EnqueueRequestsFromMapFunc(branchRequests(mgr.GetCache(), preview, r.RuntimeNamespace))

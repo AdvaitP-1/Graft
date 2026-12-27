@@ -12,13 +12,44 @@ metadata:
 rules:
   - apiGroups: [graft.dev]
     resources: [databasebranches]
-    verbs: [get, list, watch, patch, delete]
+    verbs: [delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: graft-preview-manager
+rules:
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    resourceNames: [graft-manager-cleanup]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [graft.dev]
+    resources: [databasebranches]
+    verbs: [get, list, watch, patch]
   - apiGroups: [graft.dev]
     resources: [databasebranches/status, databasebranches/finalizers]
     verbs: [update]
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, create, delete]
+    verbs: [get, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: graft-manager-cleanup
+  namespace: graft-preview
+  finalizers: [graft.dev/preview-cleanup]
+subjects:
+  - kind: ServiceAccount
+    name: graft-manager
+    namespace: graft-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: graft-preview-manager
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

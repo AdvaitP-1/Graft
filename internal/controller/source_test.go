@@ -221,9 +221,12 @@ func TestSnapshotDisappearsDuringCredentialPublication(t *testing.T) {
 			}
 			return c.Get(ctx, key, obj, opts...)
 		},
-		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
-			t.Fatalf("created %T during source loss", obj)
-			return nil
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			secret, ok := obj.(*corev1.Secret)
+			if !ok || len(secret.Data) != 0 {
+				t.Fatalf("unexpected creation during source loss: %T", obj)
+			}
+			return c.Create(ctx, obj, opts...)
 		},
 	})
 	step(t, c, b, now)

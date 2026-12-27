@@ -47,6 +47,7 @@ func TestAdmission(t *testing.T) {
 	t.Run("template", func(t *testing.T) { testTemplate(t, c) })
 	t.Run("managed template", func(t *testing.T) { testManagedTemplate(t, c) })
 	t.Run("branch", func(t *testing.T) { testBranch(t, c) })
+	t.Run("credential publication", func(t *testing.T) { testCredentialPublication(t, c) })
 	t.Run("duration", func(t *testing.T) { testDuration(t, c) })
 	t.Run("unsafe overrides", func(t *testing.T) { testOverrides(t, c) })
 }

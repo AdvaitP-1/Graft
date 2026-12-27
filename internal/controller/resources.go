@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
@@ -166,36 +167,54 @@ func (r *Reconciler) serverSecret(ctx context.Context, b *graft.DatabaseBranch) 
 }
 
 func (r *Reconciler) publish(ctx context.Context, b *graft.DatabaseBranch, server *corev1.Secret) error {
-	s := &corev1.Secret{ObjectMeta: metadata(b, b.Namespace), Immutable: new(true)}
-	s.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(b, graft.GroupVersion.WithKind("DatabaseBranch"))}
-	s.Data = make(map[string][]byte)
+	data := make(map[string][]byte)
 	for _, key := range []string{"host", "port", "database", "username", "password", "ca.crt"} {
 		if len(server.Data[key]) == 0 {
 			return fmt.Errorf("%w: missing credential field %s", errConflict, key)
 		}
-		s.Data[key] = server.Data[key]
+		data[key] = server.Data[key]
 	}
-	var existing corev1.Secret
-	err := r.Get(ctx, client.ObjectKeyFromObject(s), &existing)
+
+	var s corev1.Secret
+	key := client.ObjectKey{Namespace: b.Namespace, Name: resourceName(b)}
+	err := r.Get(ctx, key, &s)
 	if apierrors.IsNotFound(err) {
-		source, _, _, err := r.resolveSource(ctx, b)
-		if err != nil {
-			return err
-		}
-		if source == nil {
-			return fmt.Errorf("%w: source changed before credential publication", errConflict)
-		}
-		return r.Create(ctx, s)
+		s.ObjectMeta = metadata(b, b.Namespace)
+		s.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(b, graft.GroupVersion.WithKind("DatabaseBranch"))}
+		err = r.Create(ctx, &s)
 	}
 	if err != nil {
 		return err
 	}
-	if !metav1.IsControlledBy(&existing, b) || existing.Labels[ownerLabel] != string(b.UID) ||
-		existing.Immutable == nil || !*existing.Immutable || !existing.DeletionTimestamp.IsZero() ||
-		!maps.EqualFunc(existing.Data, s.Data, bytes.Equal) {
+	if s.UID == "" || s.ResourceVersion == "" || !metav1.IsControlledBy(&s, b) ||
+		s.Labels[ownerLabel] != string(b.UID) || !s.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("%w: unexpected client secret", errConflict)
 	}
-	return nil
+	if s.Immutable != nil || len(s.Data) != 0 {
+		if s.Immutable == nil || !*s.Immutable || !maps.EqualFunc(s.Data, data, bytes.Equal) {
+			return fmt.Errorf("%w: unexpected client credentials", errConflict)
+		}
+		return nil
+	}
+
+	// Create only an empty Secret. Publish by UID and resource version so a delayed
+	// write cannot copy credentials into a recreated namespace or replacement Secret.
+	source, _, _, err := r.resolveSource(ctx, b)
+	if err != nil {
+		return err
+	}
+	if source == nil {
+		return fmt.Errorf("%w: source changed before credential publication", errConflict)
+	}
+	var current graft.DatabaseBranch
+	if err := r.Get(ctx, client.ObjectKeyFromObject(b), &current); err != nil {
+		return err
+	}
+	if current.UID != b.UID || !current.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(&current, branchFinalizer) {
+		return fmt.Errorf("%w: branch changed before credential publication", errConflict)
+	}
+	s.Immutable, s.Data = new(true), data
+	return r.Update(ctx, &s)
 }
 
 func networkPolicy(b *graft.DatabaseBranch, namespace string) *networking.NetworkPolicy {

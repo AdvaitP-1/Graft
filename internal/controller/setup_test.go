@@ -6,6 +6,8 @@ import (
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
 	"github.com/AdvaitP-1/Graft/internal/scheme"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -19,17 +21,25 @@ func TestWatchesAreScopedToTheInstallation(t *testing.T) {
 	if _, ok := opts.DefaultNamespaces["requests"]; !ok || len(opts.DefaultNamespaces) != 1 || !opts.ReaderFailOnMissingInformer {
 		t.Fatal("expected a single preview namespace and explicit informer registration")
 	}
-	if len(opts.ByObject) != 2 {
-		t.Fatal("expected only template and writer overrides")
+	if len(opts.ByObject) != 3 {
+		t.Fatal("unexpected watch overrides")
 	}
 	for obj, scope := range opts.ByObject {
-		if _, ok := scope.Namespaces["databases"]; !ok || len(scope.Namespaces) != 1 {
+		ns := "databases"
+		if _, binding := obj.(*rbacv1.RoleBinding); binding {
+			ns = "requests"
+		}
+		if _, ok := scope.Namespaces[ns]; !ok || len(scope.Namespaces) != 1 {
 			t.Errorf("%T has unscoped watches", obj)
 		}
 		switch obj.(type) {
 		case *corev1.Pod:
 			if scope.Label == nil || scope.Label.Matches(labels.Set{}) || !scope.Label.Matches(labels.Set{ownerLabel: "uid"}) {
 				t.Fatal("writer watch must require the branch label")
+			}
+		case *rbacv1.RoleBinding:
+			if scope.Field == nil || !scope.Field.Matches(fields.Set{"metadata.name": cleanupBinding}) || scope.Field.Matches(fields.Set{"metadata.name": "other"}) {
+				t.Fatal("watch must be restricted to the cleanup binding")
 			}
 		case *graft.DatabaseTemplate:
 		default:

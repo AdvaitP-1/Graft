@@ -39,3 +39,10 @@ scale:
 
 m2-group-live:
 	@bash tools/lab.sh longhorn
+
+.PHONY: namespace-reuse failover
+namespace-reuse:
+	@bash tools/lab.sh namespace
+
+failover:
+	@bash tools/failover/lab.sh

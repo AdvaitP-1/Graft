@@ -49,6 +49,9 @@ Read the [operator guide](tools/m1/README.md) for the client Secret, TLS configu
 | `make m2-group` | Optional CSI group capture, partial rollback and split WAL restore |
 | `make m2-group-live` | Longhorn split data and WAL restore under concurrent transactions in a separate 40 GiB guest |
 | `make scale` | [100 concurrent requests for ten slots](tools/scale/README.md), cross-team denials, authenticated queries and quota recovery |
+| `GRAFT_SCALE_GIB=50 make scale` | Ten clones of a 50 GiB synthetic payload in a 112 GiB guest, with readiness and ZFS allocation measurements |
+| `make namespace-reuse` | Delete a live preview namespace with both managers offline, restore them and verify that the replacement database rejects the old password |
+| `make failover` | [Recover PostgreSQL after worker power loss](tools/failover/README.md) using two Longhorn replicas in two VMs on one host |
 | `make demo` | Real PostgreSQL, networking, reconciliation and storage cleanup in a fresh VM |
 | `make m0 > m0.json` | Standalone [storage feasibility probe](tools/m0/README.md) with block usage and timing data |
 

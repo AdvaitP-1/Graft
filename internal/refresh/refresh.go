@@ -100,7 +100,10 @@ func (r Runner) Run(ctx context.Context) (err error) {
 		return err
 	}
 	err = publication.Publish(ctx, r.Client, t, snap, time.Now().Add(r.FreshFor))
-	uncertain = err != nil && !apierrors.IsConflict(err)
+	if apierrors.IsConflict(err) {
+		return fmt.Errorf("template publication conflict: %w", err)
+	}
+	uncertain = err != nil
 	return err
 }
 

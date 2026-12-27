@@ -170,7 +170,8 @@ until [[ -n $winner && -n $loser ]]; do
     (( SECONDS < deadline )) || fail 'expected one successful publication and one conflict'
     sleep 1
 done
-[[ $(system logs "job/$loser") == *'the object has been modified'* ]] || fail 'expected a version conflict'
+result=$(system logs "job/$loser")
+[[ $result == *'graft-refresh: template publication conflict:'* ]] || fail "unexpected failure from $loser: $result"
 echo "$winner published and $loser backed off"
 
 echo "Checking new keys and retention of pinned generations"

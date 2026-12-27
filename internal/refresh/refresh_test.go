@@ -3,6 +3,7 @@ package refresh
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,8 +98,12 @@ func TestRefreshBoundaries(t *testing.T) {
 			}
 			r := pilot(t, hooks)
 			ctx := t.Context()
-			if err := r.Run(ctx); (err == nil) != (failure == "none") {
+			err := r.Run(ctx)
+			if (err == nil) != (failure == "none") {
 				t.Fatalf("unexpected refresh result: %v", err)
+			}
+			if failure == "conflict" && (!apierrors.IsConflict(err) || !strings.HasPrefix(err.Error(), "template publication conflict:")) {
+				t.Fatalf("missing publication conflict: %v", err)
 			}
 			template, err := r.template(ctx)
 			if err != nil {

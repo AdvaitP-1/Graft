@@ -35,8 +35,9 @@ jobs:
       - run: make envtest ENVTEST_K8S_VERSION=1.37.0
       - name: Check the lab scripts
         run: |
-          shellcheck -x tools/lab.sh tools/{m1,m2,group-restore,scale,longhorn,namespace,failover}/*.sh config/tenancy/render.sh tools/m0/setup.sh
+          shellcheck -x tools/lab.sh tools/{m1,m2,group-restore,scale,longhorn,namespace,failover,pressure,workloads}/*.sh config/tenancy/render.sh tools/m0/setup.sh
           shellcheck -s sh internal/refresh/database.sh internal/postgres/*.sh
+          python3 -B -m unittest discover -s tools/workloads
       - name: Check the importer and restored data in PostgreSQL
         run: |
           export PATH="$(pg_config --bindir):$PATH"

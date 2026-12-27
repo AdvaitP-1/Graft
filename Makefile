@@ -46,3 +46,13 @@ namespace-reuse:
 
 failover:
 	@bash tools/failover/lab.sh
+
+.PHONY: partitions pressure workloads
+partitions:
+	@bash tools/failover/lab.sh partitions
+
+pressure:
+	@bash tools/lab.sh pressure
+
+workloads:
+	@bash tools/lab.sh workloads

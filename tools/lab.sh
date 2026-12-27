@@ -9,11 +9,11 @@ pool=small
 size=0
 limit=10m
 case "$lab" in
-    m1|namespace) ;;
+    m1|namespace|pressure) ;;
     m2) programs+=(graft-import graft-refresh) ;;
     group-restore) programs=(graft-group) ;;
     longhorn) programs=(graft-group); disk=40; limit=20m ;;
-    scale)
+    scale|workloads)
         programs+=(scale)
         size=${GRAFT_SCALE_GIB:-1}
         case "$size" in
@@ -22,8 +22,16 @@ case "$lab" in
             *) echo "GRAFT_SCALE_GIB must be 1, 10 or 50" >&2; exit 1 ;;
         esac
         ;;
-    *) echo "Expected m1, namespace, m2, group-restore, longhorn or scale" >&2; exit 1 ;;
+    *) echo "Expected m1, namespace, pressure, m2, group-restore, longhorn, workloads or scale" >&2; exit 1 ;;
 esac
+rounds=${GRAFT_WORKLOAD_ROUNDS:-10}
+if [[ $lab == workloads ]]; then
+    if [[ ! $rounds =~ ^[1-9][0-9]{0,3}$ ]] || (( rounds > 5000 )); then
+        echo "GRAFT_WORKLOAD_ROUNDS must be between 1 and 5000" >&2
+        exit 1
+    fi
+    limit="$((10 + rounds * 5))m"
+fi
 case "$(uname -m)" in
     arm64|aarch64) arch=arm64 ;;
     x86_64) arch=amd64 ;;
@@ -64,5 +72,5 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - config examples tools -C "$work" "${pro
 if [[ $lab == group-restore ]]; then
     "${guest[@]}" sudo timeout 10m bash -ec 'cd graft-lab; bash tools/group-restore/install.sh; bash tools/group-restore/check.sh'
 else
-    "${guest[@]}" sudo timeout "$limit" env GRAFT_SCALE_GIB="$size" bash "graft-lab/tools/$lab/run.sh"
+    "${guest[@]}" sudo timeout "$limit" env GRAFT_SCALE_GIB="$size" GRAFT_WORKLOAD_ROUNDS="$rounds" bash "graft-lab/tools/$lab/run.sh"
 fi

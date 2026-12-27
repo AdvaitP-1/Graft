@@ -52,9 +52,14 @@ Read the [operator guide](tools/m1/README.md) for the client Secret, TLS configu
 | `GRAFT_SCALE_GIB=50 make scale` | Ten clones of a 50 GiB synthetic payload in a 112 GiB guest, with readiness and ZFS allocation measurements |
 | `make namespace-reuse` | Delete a live preview namespace with both managers offline, restore them and verify that the replacement database rejects the old password |
 | `make failover` | [Recover PostgreSQL after worker power loss](tools/failover/README.md) using two Longhorn replicas in two VMs on one host |
+| `make partitions` | [Interrupt worker API and replica connectivity](tools/failover/README.md#connectivity-failures) three times each, verify acknowledged writes, then test worker power loss |
+| `make pressure` | [Cold and cached startup, storage exhaustion and manager API interruption](tools/pressure/README.md) inside a single disposable VM |
+| `make workloads` | [Ten bursts of 100 requests](tools/workloads/README.md), authenticated queries, migrations, measured write allocation and quota reuse |
 | `make demo` | Real PostgreSQL, networking, reconciliation and storage cleanup in a fresh VM |
 | `make m0 > m0.json` | Standalone [storage feasibility probe](tools/m0/README.md) with block usage and timing data |
 
 The first envtest run downloads control plane binaries. CI also runs `make envtest ENVTEST_K8S_VERSION=1.37.0` and checks that generated files are current.
+
+For independent physical machines, follow the [Longhorn host recovery procedure](tools/hosts/README.md). Its read-only checker requires an explicit Kubernetes context, operator inventory and external transaction records. Local VM tests share one physical host.
 
 [Apache License 2.0](LICENSE)

@@ -132,19 +132,29 @@ fail_job reject-canary --checks=graft-negative
 [[ $(system logs job/reject-canary) == *'verify: worker failed'* ]] || fail 'canary test never reached verification'
 [[ $(head_uid) == "$first" ]] || fail 'rejected volume became active'
 
-echo "Interrupting a refresh before publication"
-launch interrupted
-deadline=$((SECONDS + 30))
-while true; do
-    worker=$(runtime get pod -l graft.dev/refresh-stage=build -o name)
-    if [[ -n $worker ]]; then break; fi
-    (( SECONDS < deadline )) || fail 'no import worker'
-    sleep 0.25
-done
-runtime delete "$worker" --timeout=45s
-await_job interrupted Failed
-[[ $(head_uid) == "$first" ]] || fail 'interrupted job overwrote the active generation'
-assert_empty runtime get pods -l graft.dev/template-uid
+interrupt_refresh() {
+    local stage=$1 worker candidate deadline=$((SECONDS + 75))
+    echo "Interrupting the $stage worker before publication"
+    launch "interrupt-$stage" --checks=release-checks
+    while true; do
+        worker=$(runtime get pod -l "graft.dev/refresh-stage=$stage" -o name)
+        if [[ -n $worker ]]; then break; fi
+        (( SECONDS < deadline )) || fail "no $stage worker"
+        sleep 0.25
+    done
+    runtime delete "$worker" --timeout=45s
+    await_job "interrupt-$stage" Failed
+    [[ $(head_uid) == "$first" ]] || fail "interrupted $stage replaced the approved generation"
+    check_pin masked-a "$first"
+    candidate=${worker#pod/}
+    candidate=${candidate%-check}
+    assert_empty runtime get pods -l graft.dev/template-uid
+    assert_empty runtime get "pvc/$candidate" "pvc/$candidate-check" "volumesnapshot/$candidate" --ignore-not-found
+    echo "Interrupted $stage kept the approved generation and released candidate storage"
+}
+
+interrupt_refresh build
+interrupt_refresh verify
 
 echo "Racing two verified candidates for one publication"
 # Hold both restores before verification so both jobs use the same template version.
@@ -171,8 +181,8 @@ until [[ -n $winner && -n $loser ]]; do
     sleep 1
 done
 result=$(system logs "job/$loser")
-[[ $result == *'graft-refresh: template publication conflict:'* ]] || fail "unexpected failure from $loser: $result"
-echo "$winner published and $loser backed off"
+[[ $result == *'graft-refresh: template publication conflict:'* ]] || fail "$loser failed without a publication conflict"
+echo "$winner published and $loser backed off after a publication conflict"
 
 echo "Checking new keys and retention of pinned generations"
 second=$(head_uid)

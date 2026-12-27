@@ -8,7 +8,7 @@ Run `make m2` in the repository root. This creates a temporary Lima VM using the
 2. A read-only account streams 10,000 customers and 1,000 preferences over verified TLS. The importer writes transformed rows to an independent, empty volume.
 3. PostgreSQL stops cleanly. The builder takes a snapshot and restores a temporary check volume. The verifier scans restored files including WAL and checks decoded rows for synthetic markers, checks database integrity and boots the same login and readiness scripts as the branch manager.
 4. A client queries a real branch over TLS. Joined names must match across tables, names must be unique, notes must be null and regions must be redacted. The fixture also covers a composite UUID foreign key, an identity column, a serial column, dates, timestamps, numeric values, JSONB and arrays.
-5. An unexpected source column, a deliberate marker hit and an interrupted worker each leave the approved generation unchanged. Two simultaneous builders must produce exactly one winning status update. The older branch keeps its original snapshot and pseudonyms.
+5. An unexpected source column, a deliberate marker hit and interruptions during import and verification each leave the approved generation unchanged. Two simultaneous builders must produce exactly one winning status update. The older branch keeps its original snapshot and pseudonyms.
 6. The lab stops both managers, revokes the first generation twice, restarts the managers, revokes the second generation, waits for their branches to disappear and checks the Kubernetes, OpenEBS and ZFS inventories.
 
 The marker check is a regression test for known values. It cannot prove the absence of all sensitive data. Use only synthetic fixtures in this pilot.

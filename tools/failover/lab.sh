@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [[ $# != 0 && ! ( $# == 1 && $1 == partitions ) ]]; then
+    echo "Usage: bash tools/failover/lab.sh [partitions]" >&2
+    exit 2
+fi
 case "$(uname -m)" in
     arm64|aarch64) arch=arm64 ;;
     x86_64) arch=amd64 ;;
@@ -47,7 +51,7 @@ pin_controller() {
 }
 pin_controller coredns
 on_agent apt-get update -qq
-on_agent env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y open-iscsi nfs-common >/dev/null
+on_agent env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y open-iscsi nfs-common iptables >/dev/null
 on_agent modprobe iscsi_tcp
 on_agent systemctl enable --now iscsid
 
@@ -62,6 +66,11 @@ pin_controller snapshot-controller
 on_server kubectl -n longhorn-system rollout status daemonset/longhorn-csi-plugin --timeout=180s
 on_server timeout 15m bash tools/failover/check.sh prepare
 
+if [[ ${1:-} == partitions ]]; then
+    source tools/failover/partitions.sh
+    run_partitions
+fi
+
 # Node unreachability alone cannot establish that the old writer has stopped.
 limactl stop --force "$agent"
 [[ $(limactl list --format '{{.Status}}' "$agent") == Stopped ]] || {
@@ -69,6 +78,8 @@ limactl stop --force "$agent"
     exit 1
 }
 echo "Confirmed $agent is powered off"
-on_server timeout 20m bash tools/failover/check.sh recover --fenced "lima-$agent"
+start=$SECONDS
+on_server timeout 20m env GRAFT_LAB_MODE="${1:-failover}" bash tools/failover/check.sh recover --fenced "lima-$agent"
+echo "Verified authenticated transfer $((SECONDS - start)) seconds after confirmed power loss"
 limactl start --tty=false "$agent"
-on_server timeout 15m bash tools/failover/check.sh verify
+on_server timeout 15m env GRAFT_LAB_MODE="${1:-failover}" bash tools/failover/check.sh verify

@@ -74,6 +74,7 @@ YAML
 query() {
     # shellcheck disable=SC2016 # Credentials are read only in the client container.
     preview exec -i client -- sh -ec '
+        if [ -n "$1" ]; then export PGHOSTADDR=$1; fi
         PGHOST=$(cat /db/host)
         PGPASSWORD=$(cat /db/password)
         export PGHOST PGPASSWORD PGUSER=graft PGDATABASE=postgres PGCONNECT_TIMEOUT=3
@@ -82,8 +83,8 @@ query() {
             if pg_isready -q -t 2; then break; fi
             sleep 1
         done
-        exec psql -XqAtw -v ON_ERROR_STOP=1
-    '
+        exec stdbuf -oL psql -XqAtw -v ON_ERROR_STOP=1
+    ' sh "${1:-}"
 }
 
 verify_transfers() {
@@ -158,6 +159,7 @@ SET LOCAL synchronous_commit = on;
 INSERT INTO transfers VALUES (3, 75), (4, -75);
 COMMIT;
 SQL
+    if [[ ${GRAFT_LAB_MODE:-} == partitions ]]; then verify_ledger; fi
     echo "Confirmed pre-failure transaction and committed a new transfer on $server"
 }
 
@@ -167,6 +169,7 @@ verify() {
     wait_replicas "$server" healthy
     storage_identity | diff - failover.identity
     verify_transfers '1:-100,2:100,3:75,4:-75'
+    if [[ ${GRAFT_LAB_MODE:-} == partitions ]]; then verify_ledger; fi
     echo "Both transfers survived failover and replica recovery"
     preview delete pod client --timeout=30s
     preview delete databasebranch pr-412 --timeout=120s
@@ -178,13 +181,15 @@ verify() {
     echo "Longhorn failover and cleanup passed"
 }
 
+source tools/failover/probes.sh
+
 nodes=$(kubectl get nodes -o name | sort)
 [[ $nodes == "node/$agent"$'\n'"node/$server" ]] || fail "expected exactly two lab nodes"
 agent_uid=$(kubectl get node "$agent" -o jsonpath='{.metadata.uid}')
 [[ -n $agent_uid ]] || fail "missing agent identity"
 case ${1:-} in
     prepare) prepare ;;
-    recover|verify)
+    recover|verify|monitor|target|wait_for_commit|observe|restored|verify_ledger)
         read -r uid volume original expected_agent_uid < failover.state
         [[ $agent_uid == "$expected_agent_uid" ]] || fail "agent identity changed"
         writer=graft-$uid

@@ -1,7 +1,10 @@
 import io
 import json
 import subprocess
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import graft_pr
@@ -147,3 +150,55 @@ class GitHubTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, f"^GitHub returned HTTP {code}$"):
                 graft_pr.read_pull_request(412)
         self.assertEqual(connection.close.call_count, 3)
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.runner = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = self.runner / "repository-id"
+        self.repo.write_text("42")
+        self.payload = self.runner / "event.json"
+        self.payload.write_text(json.dumps(event()))
+        self.enterContext(patch.object(graft_pr, "RUNNER_DIR", self.runner))
+        self.enterContext(patch.dict("os.environ", clear=True, GH_TOKEN="private-token",
+                                     GITHUB_REPOSITORY="owner/repo", GITHUB_EVENT_PATH=str(self.payload),
+                                     GRAFT_NAMESPACE="graft-alpha-preview"))
+        self.cli = self.enterContext(patch("graft_pr.subprocess.run"))
+        self.connect = self.enterContext(patch("graft_pr.http.client.HTTPSConnection"))
+
+    def failure(self, expected):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output), self.assertRaises(SystemExit) as raised:
+            graft_pr.main()
+        self.assertEqual(raised.exception.code, expected)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_untrusted_repository_or_corrupt_payload_stops_before_io(self):
+        message = "Check the event identity, runner configuration and API connectivity"
+        self.repo.write_text("43")
+        self.failure(message)
+        self.repo.write_text("42")
+        self.payload.write_text("invalid private payload")
+        self.failure(message)
+        self.cli.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_cli_failure_never_prints_child_output_or_passes_runner_environment(self):
+        self.cli.return_value = subprocess.CompletedProcess([], 5, "sensitive data", "private-token")
+        self.failure("graft status exited 5")
+        self.connect.assert_not_called()
+        command, = self.cli.call_args.args
+        self.assertEqual(command[:2], ["/opt/graft/graft", "status"])
+        self.assertEqual(command[command.index("--kubeconfig") + 1], str(self.runner / "kubeconfig"))
+        self.assertEqual(self.cli.call_args.kwargs["env"], {})
+
+    def test_api_outage_never_logs_response_body_or_mutates_the_branch(self):
+        self.payload.write_text(json.dumps(event("closed")))
+        self.cli.return_value = subprocess.CompletedProcess([], 0, json.dumps(branch("live")))
+        response = io.BytesIO(b"private-token")
+        response.status = 503
+        self.connect.return_value.getresponse.return_value = response
+        self.failure("GitHub returned HTTP 503")
+        self.cli.assert_called_once()
+        self.assertEqual(self.cli.call_args.args[0][1], "status")
+        self.connect.return_value.close.assert_called_once()

@@ -8,6 +8,10 @@ import subprocess
 import time
 from urllib.parse import quote
 
+RUNNER_DIR = Path("/run/graft")
+GRAFT = "/opt/graft/graft"
+TTL = "2h"
+
 
 def read_pull_request(number):
     repository = quote(os.environ["GITHUB_REPOSITORY"], safe="/")
@@ -42,7 +46,7 @@ def from_repository(pr, repo_id):
     return bool(head) and positive_id(head["id"]) == repo_id
 
 
-def reconcile(event, repo_id, namespace, read_pr, kubeconfig, graft="/opt/graft/graft"):
+def reconcile(event, repo_id, namespace, read_pr, kubeconfig):
     if event["action"] not in ("opened", "reopened", "synchronize", "closed"):
         raise ValueError("unexpected pull request event")
     pr = event["pull_request"]
@@ -58,9 +62,9 @@ def reconcile(event, repo_id, namespace, read_pr, kubeconfig, graft="/opt/graft/
 
     def cli(command, *args):
         result = subprocess.run(
-            [graft, command, name, "--namespace", namespace, "--request-id", request_id,
+            [GRAFT, command, name, "--namespace", namespace, "--request-id", request_id,
              "--kubeconfig", kubeconfig, "--output", "json", *args],
-            env={}, capture_output=True, text=True, timeout=100,
+            env={}, capture_output=True, text=True, timeout=100, check=False,
         )
         if command == "status" and result.returncode == 3:
             return None
@@ -91,16 +95,16 @@ def reconcile(event, repo_id, namespace, read_pr, kubeconfig, graft="/opt/graft/
         time.sleep(1)
         existing = cli("status")
 
-    branch = cli("create", "--template", "main-pg", "--ttl", "2h")
+    branch = cli("create", "--template", "main-pg", "--ttl", TTL)
     return cli("wait", "--uid", branch["uid"])
 
 
 def main():
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        repo_id = int(Path("/run/graft/repository-id").read_text())
+        repo_id = int((RUNNER_DIR / "repository-id").read_text())
         reconcile(event, repo_id, os.environ["GRAFT_NAMESPACE"], read_pull_request,
-                  "/run/graft/kubeconfig")
+                  str(RUNNER_DIR / "kubeconfig"))
     except RuntimeError as error:
         raise SystemExit(str(error)) from None
     except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException, subprocess.TimeoutExpired):

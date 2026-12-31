@@ -28,4 +28,19 @@ python3 -B -m unittest discover -s examples/github-action
 go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9 examples/github-action/graft.yaml
 ```
 
-Before enabling a real project, use a disposable repository and an isolated team with synthetic data. Open a PR and record its branch UID. Replay the job and push another commit, verifying the same UID. Close, wait for cleanup, reopen and replay the previous close. Verify the new UID survives. Exercise cancellation after creation and confirm TTL reclamation. A fork must never schedule the privileged job. Check that no client credentials appear in logs and all storage and quota return after teardown.
+Run `make m3` for a [local rehearsal](../../tools/m3/README.md). It feeds event files to the helper's entry point and substitutes a local HTTPS response for GitHub. The CLI, requester token, quota and cleanup controller are real. During cancellation the lab simulates exit 130 from the wait command and shortens the TTL to ten seconds. The API outage, stale close and cancellation checks run without contacting GitHub.
+
+## Qualify live dispatch
+
+Use a disposable repository and an isolated team with synthetic data. Require the runner restrictions above before enabling the workflow. Use a separate platform observer to record resource identities and times. Never expose that observer's credentials to jobs. Record the reviewed workflow revision, runner image digest, PR number, job IDs and starting quota and storage inventories.
+
+| Trial | Pass criteria |
+| --- | --- |
+| Runner access | Review the group's allowed workflow and ref. Verify a different workflow cannot use the group with an uncredentialed test runner before issuing any tokens. A fork PR skips the privileged job. |
+| Open | A same-repository PR creates exactly one Ready branch. Save its UID, request ID and expiration. A trusted client can query the synthetic fixture. |
+| Replay | Rerun the open job and push a change to the same PR. After each job, UID and expiration match the original. |
+| Close and reopen | Close and wait for cleanup. Reopen and require a fresh UID. Rerun the old close job while the PR is open. The new UID remains Ready. |
+| Cancel | On a separate PR, cancel after observing creation and before the wait finishes. Confirm cancellation in Actions. Send no more events until the operator reclaims the branch at its original two-hour expiration. Record cleanup latency. A missed cancellation window requires another trial. |
+| Teardown | Close all PRs and verify requester quota, database workloads, credentials, claims and backend storage match the starting inventory. Confirm every job used a fresh runner and all runners and credential mounts are gone. |
+
+Review logs for leaked credentials and retain only redacted evidence. Stop if any control fails. Disable the workflow, withdraw runner access and have the platform operator investigate residual allocations before removing the test environment.

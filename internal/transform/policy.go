@@ -47,15 +47,22 @@ func parsePolicy(data []byte) (policy, error) {
 			return policy{}, errors.New("invalid policy table")
 		}
 		tables[t.Name] = true
-		columns := make(map[string]bool)
-		for _, c := range t.Columns {
-			if !identifier(c.Name) || columns[c.Name] || !c.valid() {
-				return policy{}, errors.New("invalid column rule")
-			}
-			columns[c.Name] = true
+		if !t.validColumns() {
+			return policy{}, errors.New("invalid column rule")
 		}
 	}
 	return p, nil
+}
+
+func (t table) validColumns() bool {
+	seen := make(map[string]bool, len(t.Columns))
+	for _, c := range t.Columns {
+		if !identifier(c.Name) || seen[c.Name] || !c.valid() {
+			return false
+		}
+		seen[c.Name] = true
+	}
+	return true
 }
 
 func identifier(s string) bool {
@@ -68,16 +75,29 @@ func (c column) valid() bool {
 	}
 	switch c.Action {
 	case "keep":
-		return (c.Type == "smallint" || c.Type == "integer" || c.Type == "bigint" || c.Type == "boolean") && c.Value == nil && c.Domain == ""
+		return c.keepable() && c.Value == nil && c.Domain == ""
 	case "nullify":
 		return c.Value == nil && c.Domain == ""
 	case "constant":
-		return c.Value != nil && !strings.ContainsRune(*c.Value, 0) && c.Domain == ""
+		return c.Domain == "" && c.Value != nil && !strings.ContainsRune(*c.Value, 0)
 	case "hmac":
-		return (c.Type == "text" || c.Type == "uuid") && c.Value == nil && domainName.MatchString(c.Domain)
+		return c.validPseudonym()
 	default:
 		return false
 	}
+}
+
+func (c column) keepable() bool {
+	switch c.Type {
+	case "smallint", "integer", "bigint", "boolean":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c column) validPseudonym() bool {
+	return c.Value == nil && (c.Type == "text" || c.Type == "uuid") && domainName.MatchString(c.Domain)
 }
 
 func (t table) mask(row []any, mac hash.Hash) error {

@@ -333,6 +333,15 @@ func TestMissingAndDenied(t *testing.T) {
 	invoke(t, t.Context(), denied, "wait pr-412", 5)
 }
 
+func TestCreateTTLBounds(t *testing.T) {
+	for _, ttl := range []time.Duration{10 * time.Second, 24 * time.Hour} {
+		opts, err := parse([]string{"create", "pr-412", "--namespace", "preview", "--template", "main", "--ttl", ttl.String()})
+		if err != nil || opts.ttl != ttl {
+			t.Errorf("ttl %s parsed as %s: %v", ttl, opts.ttl, err)
+		}
+	}
+}
+
 func TestInvalidArguments(t *testing.T) {
 	for _, args := range []string{
 		"", "unknown", "list extra --namespace ns", "status pr-412", "wait ../name --namespace ns",
@@ -426,5 +435,24 @@ func TestListFollowsPagesWithoutPublishingPartialResults(t *testing.T) {
 				t.Fatalf("incomplete output %s", got)
 			}
 		})
+	}
+}
+
+func TestListRejectsStalledPagination(t *testing.T) {
+	var calls atomic.Int32
+	cfg := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) > 2 {
+			t.Error("retried a stalled page")
+			reject(w, http.StatusBadRequest, metav1.StatusReasonBadRequest)
+			return
+		}
+		reply(w, http.StatusOK, graft.DatabaseBranchList{
+			TypeMeta: metav1.TypeMeta{Kind: "DatabaseBranchList", APIVersion: "graft.dev/v1alpha1"},
+			ListMeta: metav1.ListMeta{Continue: "same"},
+			Items:    []graft.DatabaseBranch{*readyBranch()},
+		})
+	})
+	if got := invoke(t, t.Context(), cfg, "list --output json", 1); got != "" || calls.Load() != 2 {
+		t.Fatalf("stalled list produced %q after %d calls", got, calls.Load())
 	}
 }

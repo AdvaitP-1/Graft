@@ -56,30 +56,11 @@ func (o options) client() (*branches, error) {
 }
 
 func (o options) execute(ctx context.Context, c *branches) ([]result, error) {
-	if o.command == "list" {
-		rows := make([]result, 0)
-		opts := metav1.ListOptions{Limit: listPageSize}
-		for {
-			list, err := c.List(ctx, opts)
-			if err != nil {
-				return nil, err
-			}
-			for i := range list.Items {
-				rows = append(rows, describe(&list.Items[i]))
-			}
-			if list.Continue == "" {
-				return rows, nil
-			}
-			if list.Continue == opts.Continue {
-				return nil, errors.New("branch list did not advance")
-			}
-			opts.Continue = list.Continue
-		}
-	}
-
 	var branch *graft.DatabaseBranch
 	var err error
 	switch o.command {
+	case "list":
+		return listBranches(ctx, c)
 	case "create":
 		branch, err = o.create(ctx, c)
 	case "wait":
@@ -96,6 +77,27 @@ func (o options) execute(ctx context.Context, c *branches) ([]result, error) {
 		return nil, err
 	}
 	return []result{describe(branch)}, nil
+}
+
+func listBranches(ctx context.Context, c *branches) ([]result, error) {
+	rows := make([]result, 0)
+	opts := metav1.ListOptions{Limit: listPageSize}
+	for {
+		list, err := c.List(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		for i := range list.Items {
+			rows = append(rows, describe(&list.Items[i]))
+		}
+		if list.Continue == "" {
+			return rows, nil
+		}
+		if list.Continue == opts.Continue {
+			return nil, errors.New("branch list did not advance")
+		}
+		opts.Continue = list.Continue
+	}
 }
 
 func (o options) get(ctx context.Context, c *branches) (*graft.DatabaseBranch, error) {

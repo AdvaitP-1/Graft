@@ -14,6 +14,10 @@ func TestValidSource(t *testing.T) {
 	}
 	for _, dsn := range []string{
 		prefix,
+		prefix + "sslmode=verify-full#fragment",
+		prefix + "sslmode=verify-full&host=other",
+		prefix + "sslmode=verify-full&sslrootcert=/input/ca.crt&sslrootcert=/input/ca.crt",
+		prefix + "sslmode=verify-full&invalid=%",
 		prefix + "sslmode=prefer",
 		prefix + "sslmode=disable",
 		prefix + "sslmode=verify-full&sslrootcert=/etc/other",

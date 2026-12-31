@@ -70,7 +70,11 @@ func validSource(dsn string) bool {
 	if err != nil || (u.Scheme != "postgresql" && u.Scheme != "postgres") || u.Hostname() == "" || u.User.Username() == "" || u.Fragment != "" {
 		return false
 	}
-	q, err := url.ParseQuery(u.RawQuery)
+	return validTLSOptions(u.RawQuery)
+}
+
+func validTLSOptions(query string) bool {
+	q, err := url.ParseQuery(query)
 	if err != nil || len(q["sslmode"]) != 1 {
 		return false
 	}

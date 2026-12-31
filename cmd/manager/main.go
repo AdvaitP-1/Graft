@@ -48,14 +48,7 @@ func run(preview, runtime, election, immediateClass string) error {
 	if err := validateNamespaces(preview, runtime, election); err != nil {
 		return err
 	}
-	s, err := scheme.New()
-	if err != nil {
-		return err
-	}
-	if err := coordination.AddToScheme(s); err != nil {
-		return err
-	}
-	cache, err := controller.WatchOptions(preview, runtime)
+	opts, err := managerOptions(preview, runtime, election)
 	if err != nil {
 		return err
 	}
@@ -63,21 +56,12 @@ func run(preview, runtime, election, immediateClass string) error {
 	if err != nil {
 		return err
 	}
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:                        s,
-		Cache:                         cache,
-		LeaderElection:                true,
-		LeaderElectionID:              "graft-manager",
-		LeaderElectionNamespace:       election,
-		LeaderElectionReleaseOnCancel: true,
-		HealthProbeBindAddress:        ":8081",
-		Metrics:                       server.Options{BindAddress: "127.0.0.1:8080"},
-	})
+	mgr, err := ctrl.NewManager(cfg, opts)
 	if err != nil {
 		return err
 	}
 	// Use informers for scheduling only. Recheck approval and ownership against the API server.
-	direct, err := client.New(cfg, client.Options{Scheme: s, Mapper: mgr.GetRESTMapper()})
+	direct, err := client.New(cfg, client.Options{Scheme: opts.Scheme, Mapper: mgr.GetRESTMapper()})
 	if err != nil {
 		return err
 	}
@@ -97,4 +81,28 @@ func run(preview, runtime, election, immediateClass string) error {
 		return err
 	}
 	return mgr.Start(ctx)
+}
+
+func managerOptions(preview, runtime, election string) (ctrl.Options, error) {
+	s, err := scheme.New()
+	if err != nil {
+		return ctrl.Options{}, err
+	}
+	if err := coordination.AddToScheme(s); err != nil {
+		return ctrl.Options{}, err
+	}
+	cache, err := controller.WatchOptions(preview, runtime)
+	if err != nil {
+		return ctrl.Options{}, err
+	}
+	return ctrl.Options{
+		Scheme:                        s,
+		Cache:                         cache,
+		LeaderElection:                true,
+		LeaderElectionID:              "graft-manager",
+		LeaderElectionNamespace:       election,
+		LeaderElectionReleaseOnCancel: true,
+		HealthProbeBindAddress:        ":8081",
+		Metrics:                       server.Options{BindAddress: "127.0.0.1:8080"},
+	}, nil
 }

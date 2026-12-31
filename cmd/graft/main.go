@@ -63,7 +63,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	results, err := o.execute(ctx, c)
 	if err != nil {
-		code, message := failure(err)
+		code, message := failure(ctx, err)
 		fmt.Fprintln(stderr, "graft:", message)
 		return code
 	}
@@ -120,28 +120,36 @@ func parse(args []string) (options, error) {
 	if err != nil {
 		return o, err
 	}
-	if o.command != "list" && o.name == "" {
-		return o, errors.New("provide a valid branch name before the flags")
-	}
-	if len(validation.IsDNS1123Label(o.namespace)) != 0 {
-		return o, errors.New("provide a valid --namespace")
-	}
-	if o.timeout <= 0 || (o.output != "text" && o.output != "json") {
-		return o, errors.New("expected a positive --timeout and --output text or json")
-	}
-	if o.command == "create" && (len(validation.IsDNS1123Subdomain(o.template)) != 0 || o.ttl < 10*time.Second || o.ttl > 24*time.Hour) {
-		return o, errors.New("provide a valid --template and a --ttl between 10s and 24h")
-	}
-	if o.command == "delete" && o.uid == "" {
-		return o, errors.New("delete requires --uid from create or status")
-	}
-	if (o.requestID != "" && !identifier.MatchString(o.requestID)) || (o.uid != "" && !identifier.MatchString(o.uid)) {
-		return o, errors.New("invalid --request-id or --uid")
-	}
-	return o, nil
+	return o, o.validate()
 }
 
-func failure(err error) (int, string) {
+func (o options) validate() error {
+	if o.command != "list" && o.name == "" {
+		return errors.New("provide a valid branch name before the flags")
+	}
+	if len(validation.IsDNS1123Label(o.namespace)) != 0 {
+		return errors.New("provide a valid --namespace")
+	}
+	if o.timeout <= 0 || (o.output != "text" && o.output != "json") {
+		return errors.New("expected a positive --timeout and --output text or json")
+	}
+	if o.command == "create" && (len(validation.IsDNS1123Subdomain(o.template)) != 0 || o.ttl < 10*time.Second || o.ttl > 24*time.Hour) {
+		return errors.New("provide a valid --template and a --ttl between 10s and 24h")
+	}
+	if o.command == "delete" && o.uid == "" {
+		return errors.New("delete requires --uid from create or status")
+	}
+	if (o.requestID != "" && !identifier.MatchString(o.requestID)) || (o.uid != "" && !identifier.MatchString(o.uid)) {
+		return errors.New("invalid --request-id or --uid")
+	}
+	return nil
+}
+
+func failure(ctx context.Context, err error) (int, string) {
+	// HTTP can report a signal-specific cause or a transport failure during cancellation.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		return 130, "canceled"

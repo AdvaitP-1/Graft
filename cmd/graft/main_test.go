@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -269,19 +271,51 @@ func TestWaitPinsIdentity(t *testing.T) {
 }
 
 func TestWaitStops(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cfg := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		cancel()
-		<-r.Context().Done()
-	})
-	invoke(t, ctx, cfg, "wait pr-412", 130)
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"plain", nil},
+		{"with cause", errors.New(canary)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			cfg := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				cancel(tc.cause)
+				<-r.Context().Done()
+			})
+			invoke(t, ctx, cfg, "wait pr-412", 130)
+		})
+	}
+}
+
+func TestWaitTimeout(t *testing.T) {
 	stale := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		b := readyBranch()
 		b.Status.ObservedGeneration = 0
 		reply(w, 200, b)
 	})
 	invoke(t, t.Context(), stale, "wait pr-412 --timeout 50ms", 6)
+}
+
+func TestTransportFailure(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, tc := range []struct {
+		ctx  context.Context
+		want int
+	}{
+		{t.Context(), 1},
+		{canceled, 130},
+		{expired, 6},
+	} {
+		if got, _ := failure(tc.ctx, io.ErrUnexpectedEOF); got != tc.want {
+			t.Errorf("context error %v: exit %d, want %d", tc.ctx.Err(), got, tc.want)
+		}
+	}
 }
 
 func TestMissingAndDenied(t *testing.T) {
@@ -348,5 +382,49 @@ func TestListEmpty(t *testing.T) {
 	})
 	if out := invoke(t, t.Context(), cfg, "list --output json", 0); out != "[]\n" {
 		t.Fatal(out)
+	}
+}
+
+func TestListFollowsPagesWithoutPublishingPartialResults(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("secondPageFailure=%t", fail), func(t *testing.T) {
+			cfg := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.URL.Path != collection || q.Get("limit") == "" || q.Get("limit") == "0" {
+					t.Error("expected a bounded namespace list")
+				}
+				page := graft.DatabaseBranchList{
+					TypeMeta: metav1.TypeMeta{Kind: "DatabaseBranchList", APIVersion: "graft.dev/v1alpha1"},
+					Items:    []graft.DatabaseBranch{*readyBranch()},
+				}
+				switch q.Get("continue") {
+				case "":
+					page.Continue = "next/+"
+				case "next/+":
+					if fail {
+						reject(w, http.StatusForbidden, metav1.StatusReasonForbidden)
+						return
+					}
+					page.Items[0].Name = "pr-413"
+					page.Items[0].UID = "second"
+				default:
+					t.Error("incorrect continuation token")
+					reject(w, http.StatusBadRequest, metav1.StatusReasonBadRequest)
+					return
+				}
+				reply(w, http.StatusOK, page)
+			})
+			if fail {
+				if got := invoke(t, t.Context(), cfg, "list --output json", 5); got != "" {
+					t.Fatalf("partial output %s", got)
+				}
+				return
+			}
+			var rows []result
+			got := invoke(t, t.Context(), cfg, "list --output json", 0)
+			if err := json.Unmarshal([]byte(got), &rows); err != nil || len(rows) != 2 || rows[0].UID != "first" || rows[1].UID != "second" {
+				t.Fatalf("incomplete output %s", got)
+			}
+		})
 	}
 }

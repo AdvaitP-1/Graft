@@ -82,18 +82,8 @@ func (o options) check() (checkpoint, error) {
 	if err != nil {
 		return checkpoint{}, err
 	}
-	if (o.inventory == "") == (o.previous == "") {
-		return checkpoint{}, errors.New("supply -inventory for preflight or -previous for recovery")
-	}
-	var prior checkpoint
-	if o.previous != "" {
-		if err := load(o.previous, &prior); err != nil {
-			return checkpoint{}, err
-		}
-		if prior.Context != o.context || prior.Branch != o.branch || prior.Phase == "" {
-			return checkpoint{}, errors.New("previous checkpoint is for a different trial or is incomplete")
-		}
-	} else if err := load(o.inventory, &prior.Inventory); err != nil {
+	prior, err := o.prior()
+	if err != nil {
 		return checkpoint{}, err
 	}
 	var power *fence
@@ -118,6 +108,24 @@ func (o options) check() (checkpoint, error) {
 	return next, err
 }
 
+func (o options) prior() (checkpoint, error) {
+	if (o.inventory == "") == (o.previous == "") {
+		return checkpoint{}, errors.New("supply -inventory for preflight or -previous for recovery")
+	}
+	var prior checkpoint
+	if o.previous != "" {
+		if err := load(o.previous, &prior); err != nil {
+			return checkpoint{}, err
+		}
+		if prior.Context != o.context || prior.Branch != o.branch || prior.Phase == "" {
+			return checkpoint{}, errors.New("previous checkpoint is for a different trial or is incomplete")
+		}
+	} else if err := load(o.inventory, &prior.Inventory); err != nil {
+		return checkpoint{}, err
+	}
+	return prior, nil
+}
+
 func load(path string, v any) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -135,25 +143,33 @@ func load(path string, v any) error {
 	return nil
 }
 
+func (p checkpoint) validatePrior(now time.Time) error {
+	if p.Phase == "" {
+		return nil
+	}
+	if p.ObservedAt.IsZero() || !now.After(p.ObservedAt) || len(p.Transfers) == 0 || len(p.Transfers)%2 != 0 || strings.TrimSpace(p.WriterUID) == "" {
+		return errors.New("incomplete prior checkpoint")
+	}
+	if p.WriterNode != p.expectedWriter().Node || (p.Phase == "healthy" && p.Fence != nil) {
+		return errors.New("inconsistent prior placement or fencing evidence")
+	}
+	return nil
+}
+
 func (p checkpoint) advance(power *fence, now time.Time) (checkpoint, error) {
-	n := p
-	n.ObservedAt = now
-	if p.Phase != "" {
-		if p.ObservedAt.IsZero() || !now.After(p.ObservedAt) || len(p.Transfers) == 0 || len(p.Transfers)%2 != 0 || strings.TrimSpace(p.WriterUID) == "" {
-			return checkpoint{}, errors.New("incomplete prior checkpoint")
-		}
-		if p.WriterNode != p.expectedWriter().Node || (p.Phase == "healthy" && p.Fence != nil) {
-			return checkpoint{}, errors.New("inconsistent prior placement or fencing evidence")
-		}
+	if err := p.validatePrior(now); err != nil {
+		return checkpoint{}, err
 	}
 	if p.Phase != "healthy" && power != nil {
 		return checkpoint{}, errors.New("power-off evidence is only accepted at the degraded checkpoint")
 	}
+	n := p
+	n.ObservedAt = now
 	switch p.Phase {
 	case "":
 		n.Phase = "healthy"
 	case "healthy":
-		if power == nil || !power.matches(p.Inventory) || !power.ObservedAt.After(p.ObservedAt) || power.ObservedAt.After(now) {
+		if !power.confirmedAfter(p, now) {
 			return checkpoint{}, errors.New("need independent power-off evidence for one worker after preflight")
 		}
 		n.Phase, n.Fence = "degraded", power
@@ -173,6 +189,10 @@ func (p checkpoint) expectedWriter() host {
 		return p.Inventory.Standby
 	}
 	return p.Inventory.Writer
+}
+
+func (f *fence) confirmedAfter(p checkpoint, now time.Time) bool {
+	return f != nil && f.matches(p.Inventory) && f.ObservedAt.After(p.ObservedAt) && !f.ObservedAt.After(now)
 }
 
 func (f fence) matches(i inventory) bool {
@@ -246,6 +266,10 @@ func ledger(ack, rows string, previous []int64, phase string) ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
+	return verifyTransfers(actual, expected, previous, phase)
+}
+
+func verifyTransfers(actual, expected, previous []int64, phase string) ([]int64, error) {
 	if !slices.Equal(actual, expected) || len(previous) > len(actual) || !slices.Equal(previous, actual[:len(previous)]) {
 		return nil, errors.New("readback must match the independent ledger and preserve all prior transfers")
 	}

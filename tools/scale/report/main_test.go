@@ -83,3 +83,17 @@ func TestRejectReadErrorAfterValidSummary(t *testing.T) {
 		t.Fatalf("expected read failure, got %v", err)
 	}
 }
+
+func TestRejectExtraMeasurementsAfterCleanup(t *testing.T) {
+	for _, tc := range []struct{ line, reason string }{
+		{"source_bytes", "expected one source size"},
+		{timingPrefix + "[1,2,3,4,5,6,7,8,9,10]", "duplicate readiness"},
+		{"pod/probe-10 condition met", "unexpected probe"},
+		{"graft/pvc-10 110 64000000000 graft/pvc-seed@published", "unexpected clone"},
+	} {
+		_, err := summarize(strings.NewReader(scaleLog()+tc.line), 50)
+		if err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Errorf("line %q: expected %q, got %v", tc.line, tc.reason, err)
+		}
+	}
+}

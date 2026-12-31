@@ -57,3 +57,41 @@ source ./crds.sh
 		})
 	}
 }
+
+func TestLabInstallationWaitsBeforeEnablingQuota(t *testing.T) {
+	const script = `
+hostname() { echo lima-graft-m0-test; }
+bash() {
+    case "$1" in
+        tools/m1/image.sh) ;;
+        tools/helm/crds.sh) echo discovery; return "$DISCOVERY_STATUS" ;;
+        *) exit 2 ;;
+    esac
+}
+kubectl() {
+    case "$*" in
+        "apply -f config/crd/bases") echo apply ;;
+        "wait --for=condition=Established "*) echo established ;;
+        "apply -k config/manager") echo manager ;;
+        "-n graft-system rollout status "*) ;;
+        *) exit 2 ;;
+    esac
+}
+source tools/m1/install.sh "$@"
+`
+	for _, tc := range []struct {
+		option, status, want string
+	}{
+		{"", "0", "apply\nestablished\nmanager\n"},
+		{"--with-quota", "0", "discovery\nmanager\n"},
+		{"--with-quota", "1", "discovery\n"},
+	} {
+		cmd := exec.Command("bash", "-c", script, "lab", tc.option)
+		cmd.Dir = "../.."
+		cmd.Env = append(cmd.Environ(), "DISCOVERY_STATUS="+tc.status)
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != (tc.status == "0") || string(out) != tc.want {
+			t.Fatalf("discovery status %s: %q, %v", tc.status, out, err)
+		}
+	}
+}

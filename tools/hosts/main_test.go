@@ -196,3 +196,27 @@ func TestRejectDuplicateResources(t *testing.T) {
 		})
 	}
 }
+
+func TestRebuildRequiresOriginalFence(t *testing.T) {
+	now := time.Now()
+	p := checkpoint{
+		Phase: "degraded", Inventory: testInventory(), ObservedAt: now,
+		WriterNode: "a", WriterUID: "pod-a", Transfers: []int64{5, -5},
+	}
+	f := fence{"b", "b0", "b1", "off", "power log", now}
+	recovery := now.Add(time.Minute)
+	if _, err := p.advance(&f, recovery); err == nil {
+		t.Fatal("accepted new outage evidence at recovery")
+	}
+	if _, err := p.advance(nil, recovery); err == nil {
+		t.Fatal("accepted a missing prior fence")
+	}
+	p.Fence = &f
+	if _, err := p.advance(nil, recovery); err != nil {
+		t.Fatal(err)
+	}
+	f.ObservedAt = now.Add(time.Second)
+	if _, err := p.advance(nil, recovery); err == nil {
+		t.Fatal("accepted evidence collected after the degraded checkpoint")
+	}
+}

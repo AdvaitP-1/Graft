@@ -83,19 +83,9 @@ func (r report) validate() error {
 	if len(r.Final) != 1 || len(r.Initial) != 1 || r.Initial[0].Name != r.Final[0].Name {
 		return fmt.Errorf("pool inventory was not restored: %v", r.Final)
 	}
-	datasets := make(map[string]bool)
-	measurements := make(map[string]datasetStat)
-	for _, t := range r.Trials {
-		if t.AfterLoad.Name == "" || datasets[t.AfterLoad.Name] || t.BeforeBoot.Name != t.AfterLoad.Name {
-			return fmt.Errorf("unexpected dataset identity for %s: %q", t.Name, t.AfterLoad.Name)
-		}
-		datasets[t.AfterLoad.Name] = true
-		measurements[t.Name] = t.AfterLoad
-	}
-	for _, name := range []string{"cold-seed", "warm-seed", "warm-restore", "cold-clone", "warm-clone"} {
-		if _, ok := measurements[name]; !ok {
-			return fmt.Errorf("missing measurement for %s", name)
-		}
+	measurements, err := r.measurements()
+	if err != nil {
+		return err
 	}
 	cold, warm := measurements["cold-clone"], measurements["warm-clone"]
 	if cold.Origin == "" || cold.Origin == "-" || cold.Origin != warm.Origin {
@@ -105,6 +95,24 @@ func (r report) validate() error {
 		return fmt.Errorf("expected private allocation to increase on %s: %d -> %d", warm.Name, warm.Used, r.AfterMigration.Used)
 	}
 	return nil
+}
+
+func (r report) measurements() (map[string]datasetStat, error) {
+	datasets := make(map[string]bool)
+	measurements := make(map[string]datasetStat)
+	for _, t := range r.Trials {
+		if t.AfterLoad.Name == "" || datasets[t.AfterLoad.Name] || t.BeforeBoot.Name != t.AfterLoad.Name {
+			return nil, fmt.Errorf("unexpected dataset identity for %s: %q", t.Name, t.AfterLoad.Name)
+		}
+		datasets[t.AfterLoad.Name] = true
+		measurements[t.Name] = t.AfterLoad
+	}
+	for _, name := range []string{"cold-seed", "warm-seed", "warm-restore", "cold-clone", "warm-clone"} {
+		if _, ok := measurements[name]; !ok {
+			return nil, fmt.Errorf("missing measurement for %s", name)
+		}
+	}
+	return measurements, nil
 }
 
 type source struct {
@@ -138,6 +146,28 @@ func (l lab) provision(ctx context.Context, r *report, name string, from source)
 		return err
 	}
 	t.FirstQueryMS = time.Since(start).Milliseconds()
+	if err := l.populate(ctx, name, from); err != nil {
+		return err
+	}
+	t.PopulatedMS = time.Since(start).Milliseconds()
+	if err := l.db.verify(ctx, name, rows); err != nil {
+		return err
+	}
+	t.VerifiedMS = time.Since(start).Milliseconds()
+	t.DatabaseBytes, err = l.db.size(ctx, name)
+	if err != nil {
+		return err
+	}
+	t.AfterLoad, err = l.measure(ctx, name)
+	if err != nil {
+		return err
+	}
+	r.Trials = append(r.Trials, t)
+	log.Printf("%s populated in %dms, verified in %dms", name, t.PopulatedMS, t.VerifiedMS)
+	return nil
+}
+
+func (l lab) populate(ctx context.Context, name string, from source) error {
 	switch {
 	case from.archive != nil:
 		if err := restore(ctx, name, from.archive); err != nil {
@@ -155,21 +185,6 @@ func (l lab) provision(ctx context.Context, r *report, name string, from source)
 	if marker != "t" {
 		return fmt.Errorf("missing dataset marker on %s", name)
 	}
-	t.PopulatedMS = time.Since(start).Milliseconds()
-	if err := l.db.verify(ctx, name, rows); err != nil {
-		return err
-	}
-	t.VerifiedMS = time.Since(start).Milliseconds()
-	t.DatabaseBytes, err = l.db.size(ctx, name)
-	if err != nil {
-		return err
-	}
-	t.AfterLoad, err = l.measure(ctx, name)
-	if err != nil {
-		return err
-	}
-	r.Trials = append(r.Trials, t)
-	log.Printf("%s populated in %dms, verified in %dms", name, t.PopulatedMS, t.VerifiedMS)
 	return nil
 }
 
@@ -230,26 +245,7 @@ func (l lab) probe(ctx context.Context, r *report) error {
 		}
 	}
 
-	log.Print("checking destructive migration and source isolation")
-	start = time.Now()
-	if err := l.db.migrate(ctx, "warm-clone"); err != nil {
-		return err
-	}
-	r.MigrationMS = time.Since(start).Milliseconds()
-	r.AfterMigration, err = l.measure(ctx, "warm-clone")
-	if err != nil {
-		return err
-	}
-	if err := l.db.verifyMigrated(ctx, "warm-clone", rows); err != nil {
-		return err
-	}
-	if err := l.start(ctx, "cold-seed"); err != nil {
-		return err
-	}
-	if err := l.db.verify(ctx, "cold-seed", rows); err != nil {
-		return err
-	}
-	if err := stop(ctx, "cold-seed"); err != nil {
+	if err := l.verifyIsolation(ctx, r); err != nil {
 		return err
 	}
 
@@ -264,8 +260,29 @@ func (l lab) probe(ctx context.Context, r *report) error {
 		return err
 	}
 	r.ParentDelete, err = l.disk.inventory(ctx)
+	return err
+}
+
+func (l lab) verifyIsolation(ctx context.Context, r *report) error {
+	log.Print("checking destructive migration and source isolation")
+	start := time.Now()
+	if err := l.db.migrate(ctx, "warm-clone"); err != nil {
+		return err
+	}
+	r.MigrationMS = time.Since(start).Milliseconds()
+	var err error
+	r.AfterMigration, err = l.measure(ctx, "warm-clone")
 	if err != nil {
 		return err
 	}
-	return nil
+	if err := l.db.verifyMigrated(ctx, "warm-clone", rows); err != nil {
+		return err
+	}
+	if err := l.start(ctx, "cold-seed"); err != nil {
+		return err
+	}
+	if err := l.db.verify(ctx, "cold-seed", rows); err != nil {
+		return err
+	}
+	return stop(ctx, "cold-seed")
 }

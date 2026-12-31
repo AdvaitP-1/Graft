@@ -21,7 +21,7 @@ wait_quota() {
     done
 }
 
-bash tools/m1/install.sh
+bash tools/m1/install.sh --with-quota
 bash tools/m1/seed.sh
 kubectl apply -f config/tenancy/access.yaml
 bash config/tenancy/render.sh beta | kubectl apply -f -

@@ -35,11 +35,20 @@ jobs:
       - run: make envtest ENVTEST_K8S_VERSION=1.37.0
       - name: Check the lab scripts
         run: |
-          shellcheck -x tools/lab.sh tools/{m1,m2,group-restore,scale,longhorn,namespace,failover,pressure,workloads,helm,policy,m3}/*.sh config/tenancy/render.sh tools/m0/setup.sh
+          shellcheck -x tools/lab.sh tools/{m1,m2,group-restore,scale,longhorn,namespace,failover,pressure,helm,policy,m3}/*.sh tools/workloads/run.sh config/tenancy/render.sh tools/m0/*.sh
           shellcheck -s sh internal/refresh/database.sh internal/postgres/*.sh
+          cat tools/connectivity/read.sh tools/workloads/client.sh | shellcheck -s sh -
+          bash tools/m1/test-image.sh
+          python3 -B -m unittest discover -s tools/startup
+          python3 -B -m unittest discover -s tools/telemetry
+          python3 -B -m unittest discover -s tools/zfscheck
+          python3 -B -m unittest discover -s tools/connectivity
+          python3 -B -m unittest discover -s tools/diagnostics
+          python3 -B -m unittest discover -s tools/endurance
+          python3 -B -m unittest discover -s tools/reliability
           python3 -B -m unittest discover -s tools/workloads
           python3 -B -m unittest discover -s examples/github-action
-          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9 examples/github-action/graft.yaml
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9 .github/workflows/ci.yaml examples/github-action/graft.yaml
       - name: Verify the team chart
         run: |
           curl --fail --silent --show-error --location --retry 3 https://get.helm.sh/helm-v3.19.4-linux-amd64.tar.gz -o "$RUNNER_TEMP/helm.tgz"
@@ -48,5 +57,6 @@ jobs:
           PATH="$RUNNER_TEMP/linux-amd64:$PATH" make test-helm
       - name: Check the importer and restored data in PostgreSQL
         run: |
-          export PATH="$(pg_config --bindir):$PATH"
+          pg_bin=$(pg_config --bindir)
+          export PATH="$pg_bin:$PATH"
           make test-postgres

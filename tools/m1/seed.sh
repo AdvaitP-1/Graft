@@ -74,27 +74,4 @@ fi
 runtime exec seed -- sh -ec 'kill -INT 1'
 runtime wait --for=jsonpath='{.status.phase}'=Succeeded pod/seed --timeout=60s
 runtime delete pod/seed --timeout=60s
-runtime create -f - <<EOF_SNAPSHOT
-apiVersion: snapshot.storage.k8s.io/v1
-kind: VolumeSnapshot
-metadata:
-  name: golden
-spec:
-  volumeSnapshotClassName: $class
-  source:
-    persistentVolumeClaimName: seed
-EOF_SNAPSHOT
-runtime wait --for=jsonpath='{.status.readyToUse}'=true volumesnapshot/golden --timeout=180s
-restore_size=$(runtime get volumesnapshot golden -o jsonpath='{.status.restoreSize}')
-[[ -n $restore_size && $restore_size != 0 ]] || fail "$class snapshot has no restore size"
-runtime create -f - <<EOF_TEMPLATE
-apiVersion: graft.dev/v1alpha1
-kind: DatabaseTemplate
-metadata:
-  name: main-pg
-spec:
-  snapshotRef: golden
-  snapshotUID: $(runtime get volumesnapshot/golden -o jsonpath='{.metadata.uid}')
-  storageClassName: $class
-  engine: postgres
-EOF_TEMPLATE
+bash tools/m1/snapshot.sh "$class"

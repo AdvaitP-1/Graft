@@ -6,7 +6,7 @@ image=$2
 tag=$3
 
 # Import a scratch image directly into the guest's containerd without a registry.
-tar --owner=0 --group=0 -cf layer.tar "$binary"
+tar --owner=0 --group=0 --mode=0555 -cf layer.tar "$binary"
 digest=$(sha256sum layer.tar | cut -d' ' -f1)
 case $(uname -m) in
     aarch64) arch=arm64 ;;

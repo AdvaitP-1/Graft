@@ -5,7 +5,6 @@ server=$(hostname)
 [[ $server == lima-graft-m0-ha-*-server && $PWD == /tmp/graft-lab ]] || exit 1
 agent=${server%-server}-agent
 source tools/m1/guest.sh
-export PG_IMAGE=docker.io/library/postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 
 longhorn() { kubectl -n longhorn-system "$@"; }
 
@@ -120,6 +119,8 @@ prepare() {
     volume=$(runtime get "pvc/$writer" -o jsonpath='{.spec.volumeName}')
     original=$(runtime get "pod/$writer" -o jsonpath='{.metadata.uid}')
     wait_replicas "$agent" healthy
+    runtime get events --field-selector "involvedObject.name=$writer" --sort-by=.metadata.creationTimestamp \
+        -o 'custom-columns=FIRST:.firstTimestamp,LAST:.lastTimestamp,COUNT:.count,KIND:.involvedObject.kind,REASON:.reason,MESSAGE:.message'
     client
     storage_identity > failover.identity
     echo "$uid $volume $original $agent_uid" > failover.state

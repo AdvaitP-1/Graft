@@ -36,9 +36,10 @@ func pilot(t *testing.T, hooks interceptor.Funcs) Runner {
 }
 
 func TestRefreshBoundaries(t *testing.T) {
-	for _, failure := range []string{"none", "build", "snapshot", "verify", "expired", "conflict", "lost response"} {
+	for _, failure := range []string{"none", "build", "snapshot", "restore interrupted", "verify", "expired", "conflict", "lost response"} {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
+			restoreInterrupted := errors.New("connection closed after restore allocation")
 			var verified bool
 			hooks := interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, item client.Object, opts ...client.CreateOption) error {
@@ -51,6 +52,11 @@ func TestRefreshBoundaries(t *testing.T) {
 							}
 						} else if ref := obj.Spec.DataSource; ref == nil || ref.Kind != "VolumeSnapshot" || ref.Name+checkSuffix != obj.Name {
 							t.Fatal("did not verify the candidate")
+						} else if failure == "restore interrupted" {
+							if err := c.Create(ctx, obj.DeepCopy(), opts...); err != nil {
+								t.Fatal(err)
+							}
+							return restoreInterrupted
 						}
 					case *core.Pod:
 						stage := obj.Labels[stageLabel]
@@ -104,6 +110,9 @@ func TestRefreshBoundaries(t *testing.T) {
 			err := r.Run(ctx)
 			if (err == nil) != (failure == "none") {
 				t.Fatalf("unexpected refresh result: %v", err)
+			}
+			if failure == "restore interrupted" && !errors.Is(err, restoreInterrupted) {
+				t.Fatalf("lost restore error: %v", err)
 			}
 			if failure == "conflict" && (!apierrors.IsConflict(err) || !strings.HasPrefix(err.Error(), "template publication conflict:")) {
 				t.Fatalf("missing publication conflict: %v", err)

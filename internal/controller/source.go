@@ -29,47 +29,63 @@ func (r *Reconciler) resolveTemplate(ctx context.Context, b *graft.DatabaseBranc
 		return nil, progress{}, fmt.Errorf("read template: %w", err)
 	}
 
+	return r.checkTemplate(&t, s)
+}
+
+func (r *Reconciler) checkTemplate(t *graft.DatabaseTemplate, s *graft.DatabaseBranchStatus) (*graft.DatabaseTemplate, progress, error) {
 	if s.Managed {
-		if !t.Spec.Managed || string(t.UID) != s.TemplateUID || !t.DeletionTimestamp.IsZero() || !approved(t.Status, s) {
+		if !approved(t, s) {
 			return nil, progress{}, errRevoked
 		}
-		return &t, progress{}, nil
+		return t, progress{}, nil
 	}
 	if !t.DeletionTimestamp.IsZero() || t.Spec.Engine != "postgres" || t.UID == "" || t.Spec.StorageClassName == "" {
 		return nil, failed("InvalidTemplate", "Template is deleting or unsupported"), nil
 	}
 
 	if s.TemplateUID != "" || s.SnapshotUID != "" {
-		if t.Spec.Managed || s.TemplateUID != string(t.UID) || s.SnapshotUID != t.Spec.SnapshotUID ||
-			(s.SnapshotRef != "" && s.SnapshotRef != t.Spec.SnapshotRef) {
+		if !matchesStaticPin(t, s) {
 			return nil, failed("TemplateChanged", "Template no longer matches the pinned source"), nil
 		}
 		// Static branches created before managed templates only recorded the UID.
 		s.SnapshotRef = t.Spec.SnapshotRef
-		return &t, progress{}, nil
+		return t, progress{}, nil
 	}
 
+	return nil, r.pinSource(t, s), nil
+}
+
+func matchesStaticPin(t *graft.DatabaseTemplate, s *graft.DatabaseBranchStatus) bool {
+	return !t.Spec.Managed && s.TemplateUID == string(t.UID) && s.SnapshotUID == t.Spec.SnapshotUID &&
+		(s.SnapshotRef == "" || s.SnapshotRef == t.Spec.SnapshotRef)
+}
+
+func (r *Reconciler) pinSource(t *graft.DatabaseTemplate, s *graft.DatabaseBranchStatus) progress {
 	name, uid := t.Spec.SnapshotRef, t.Spec.SnapshotUID
 	if t.Spec.Managed {
 		head := t.Status.Active
 		if head == nil || head.Revoked {
-			return nil, progress{"Pending", "NotPublished", "Waiting for an approved generation", retryInterval}, nil
+			return progress{"Pending", "NotPublished", "Waiting for an approved generation", retryInterval}
 		}
 		now := r.now()
 		if now.Before(head.PublishedAt.Time) || !now.Before(head.ExpiresAt.Time) {
-			return nil, failed("GenerationStale", "Waiting for a fresh generation"), nil
+			return failed("GenerationStale", "Waiting for a fresh generation")
 		}
 		name, uid = head.SnapshotRef, head.SnapshotUID
 	}
 	if name == "" || uid == "" {
-		return nil, failed("InvalidTemplate", "Missing snapshot identity"), nil
+		return failed("InvalidTemplate", "Missing snapshot identity")
 	}
 	s.TemplateUID, s.SnapshotRef, s.SnapshotUID, s.Managed = string(t.UID), name, uid, t.Spec.Managed
-	return nil, progress{"Pending", "SourcePinned", "Checking the approved snapshot", time.Millisecond}, nil
+	return progress{"Pending", "SourcePinned", "Checking the approved snapshot", time.Millisecond}
 }
 
 // Expiry limits new pins. Revocation also removes existing descendants.
-func approved(status graft.DatabaseTemplateStatus, pin *graft.DatabaseBranchStatus) bool {
+func approved(t *graft.DatabaseTemplate, pin *graft.DatabaseBranchStatus) bool {
+	if !t.Spec.Managed || string(t.UID) != pin.TemplateUID || !t.DeletionTimestamp.IsZero() {
+		return false
+	}
+	status := &t.Status
 	for _, g := range status.Previous {
 		if g.SnapshotUID == pin.SnapshotUID {
 			return !g.Revoked && g.SnapshotRef == pin.SnapshotRef
@@ -95,17 +111,22 @@ func (r *Reconciler) resolveSource(ctx context.Context, b *graft.DatabaseBranch)
 	if !snapshot.DeletionTimestamp.IsZero() || string(snapshot.UID) != b.Status.SnapshotUID {
 		return nil, nil, failed("SnapshotChanged", "Snapshot is deleting or its identity changed"), nil
 	}
-	s := snapshot.Status
+	if next := snapshotReadiness(snapshot.Status); next.phase != "" {
+		return nil, nil, next, nil
+	}
+	return template, &snapshot, progress{}, nil
+}
+
+func snapshotReadiness(s *snapshotv1.VolumeSnapshotStatus) progress {
 	if s != nil && s.Error != nil {
-		return nil, nil, failed("SnapshotError", "The snapshot controller reported an error"), nil
+		return failed("SnapshotError", "The snapshot controller reported an error")
 	}
 	if s == nil || s.ReadyToUse == nil || !*s.ReadyToUse {
-		return nil, nil, progress{"Pending", "SnapshotNotReady", "Waiting for snapshot readiness", retryInterval}, nil
+		return progress{"Pending", "SnapshotNotReady", "Waiting for snapshot readiness", retryInterval}
 	}
 	if s.BoundVolumeSnapshotContentName == nil || *s.BoundVolumeSnapshotContentName == "" ||
 		s.RestoreSize == nil || s.RestoreSize.Sign() <= 0 {
-		return nil, nil, failed("InvalidSnapshot", "Snapshot requires bound content and a positive restore size"), nil
+		return failed("InvalidSnapshot", "Snapshot requires bound content and a positive restore size")
 	}
-
-	return template, &snapshot, progress{}, nil
+	return progress{}
 }

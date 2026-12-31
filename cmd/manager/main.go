@@ -20,9 +20,10 @@ func main() {
 	preview := flag.String("preview-namespace", "graft-preview", "Namespace of branch requests and client credentials")
 	runtime := flag.String("runtime-namespace", "graft-db", "Operator-managed namespace of snapshots and databases")
 	election := flag.String("leader-election-namespace", "graft-system", "Dedicated namespace for this installation's manager lease")
+	immediateClass := flag.String("immediate-storage-class", "", "StorageClass known to bind before a consumer Pod exists")
 	flag.Parse()
 	ctrl.SetLogger(zap.New())
-	if err := run(*preview, *runtime, *election); err != nil {
+	if err := run(*preview, *runtime, *election, *immediateClass); err != nil {
 		ctrl.Log.Error(err, "Manager stopped")
 		os.Exit(1)
 	}
@@ -40,7 +41,10 @@ func validateNamespaces(preview, runtime, election string) error {
 	return nil
 }
 
-func run(preview, runtime, election string) error {
+func run(preview, runtime, election, immediateClass string) error {
+	if immediateClass != "" && len(validation.IsDNS1123Subdomain(immediateClass)) != 0 {
+		return errors.New("immediate storage class must be a valid DNS subdomain")
+	}
 	if err := validateNamespaces(preview, runtime, election); err != nil {
 		return err
 	}
@@ -78,7 +82,11 @@ func run(preview, runtime, election string) error {
 		return err
 	}
 	ctx := ctrl.SetupSignalHandler()
-	reconciler := &controller.Reconciler{Client: direct, RuntimeNamespace: runtime}
+	reconciler := &controller.Reconciler{
+		Client:                direct,
+		RuntimeNamespace:      runtime,
+		ImmediateStorageClass: immediateClass,
+	}
 	if err := reconciler.Setup(ctx, mgr, preview); err != nil {
 		return err
 	}

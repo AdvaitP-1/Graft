@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strconv"
 
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
 	"github.com/AdvaitP-1/Graft/internal/postgres"
@@ -24,10 +25,13 @@ import (
 const (
 	ownerLabel  = "graft.dev/branch-uid"
 	clientLabel = "graft.dev/client"
-	port        = 5432
+	port        = postgres.Port
 )
 
-var errConflict = errors.New("branch resource conflict")
+var (
+	errConflict         = errors.New("branch resource conflict")
+	errWaitingForVolume = errors.New("waiting for claim binding")
+)
 
 func resourceName(b *graft.DatabaseBranch) string { return "graft-" + string(b.UID) }
 func endpoint(name, namespace string) string      { return name + "." + namespace + ".svc" }
@@ -112,8 +116,21 @@ func (r *Reconciler) provision(ctx context.Context, b *graft.DatabaseBranch, t *
 			},
 		},
 	}
-	if err := r.ensure(ctx, claim, &corev1.PersistentVolumeClaim{}, b.Status.SecretName != ""); err != nil {
+	var current corev1.PersistentVolumeClaim
+	published := b.Status.SecretName != ""
+	if err := r.ensure(ctx, claim, &current, published); err != nil {
 		return false, err
+	}
+	if current.Status.Phase == corev1.ClaimLost {
+		return false, errConflict
+	}
+	// Waiting on a WaitForFirstConsumer class would prevent the scheduler from binding it.
+	if r.ImmediateStorageClass != "" && t.Spec.StorageClassName == r.ImmediateStorageClass &&
+		(current.Status.Phase != corev1.ClaimBound || current.Spec.VolumeName == "") {
+		if published {
+			return false, errConflict
+		}
+		return false, errWaitingForVolume
 	}
 	if err := r.ensure(ctx, networkPolicy(b, ns), &networking.NetworkPolicy{}, false); err != nil {
 		return false, err
@@ -158,8 +175,8 @@ func (r *Reconciler) serverSecret(ctx context.Context, b *graft.DatabaseBranch) 
 		return nil, err
 	}
 	if s.Labels[ownerLabel] != string(b.UID) || !s.DeletionTimestamp.IsZero() || s.Immutable == nil || !*s.Immutable ||
-		string(s.Data["host"]) != endpoint(key.Name, key.Namespace) || string(s.Data["port"]) != "5432" ||
-		string(s.Data["username"]) != "graft" || string(s.Data["database"]) != "postgres" ||
+		string(s.Data["host"]) != endpoint(key.Name, key.Namespace) || string(s.Data["port"]) != strconv.Itoa(port) ||
+		string(s.Data["username"]) != postgres.Username || string(s.Data["database"]) != postgres.Database ||
 		len(s.Data["password"]) == 0 || len(s.Data["ca.crt"]) == 0 || len(s.Data["tls.crt"]) == 0 || len(s.Data["tls.key"]) == 0 {
 		return nil, fmt.Errorf("%w: unexpected server secret", errConflict)
 	}
@@ -232,7 +249,7 @@ func networkPolicy(b *graft.DatabaseBranch, namespace string) *networking.Networ
 }
 
 func databasePod(b *graft.DatabaseBranch, ns string) *corev1.Pod {
-	const uid int64 = 999
+	const uid = postgres.UserID
 	name := resourceName(b)
 	return &corev1.Pod{ObjectMeta: metadata(b, ns), Spec: corev1.PodSpec{
 		AutomountServiceAccountToken: new(false),
@@ -244,7 +261,7 @@ func databasePod(b *graft.DatabaseBranch, ns string) *corev1.Pod {
 		Containers: []corev1.Container{{
 			Name: "postgres", Image: postgres.Image, ImagePullPolicy: corev1.PullIfNotPresent,
 			Command: []string{"/bin/sh", "-ec", postgres.StartScript},
-			Env:     []corev1.EnvVar{{Name: "PGDATA", Value: "/var/lib/postgresql/18/docker"}},
+			Env:     []corev1.EnvVar{{Name: "PGDATA", Value: postgres.DataDirectory}},
 			SecurityContext: &corev1.SecurityContext{
 				ReadOnlyRootFilesystem: new(true), AllowPrivilegeEscalation: new(false),
 				Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
@@ -258,7 +275,7 @@ func databasePod(b *graft.DatabaseBranch, ns string) *corev1.Pod {
 				PeriodSeconds: 2, TimeoutSeconds: 2, SuccessThreshold: 1, FailureThreshold: 2,
 			},
 			VolumeMounts: []corev1.VolumeMount{
-				{Name: "data", MountPath: "/var/lib/postgresql"},
+				{Name: "data", MountPath: postgres.DataMount},
 				{Name: "identity", MountPath: "/run/graft/credentials", ReadOnly: true},
 				{Name: "work", MountPath: "/run/graft/work"},
 			},

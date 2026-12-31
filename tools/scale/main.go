@@ -62,6 +62,7 @@ func race(ctx context.Context, c client.Client) error {
 			results <- c.Create(ctx, branch)
 		}()
 	}
+	submitted := time.Now().UnixMilli()
 	close(start)
 	admitted := 0
 	var unexpected error
@@ -82,5 +83,6 @@ func race(ctx context.Context, c client.Client) error {
 	if admitted != capacity {
 		return fmt.Errorf("expected %d admissions", capacity)
 	}
+	fmt.Printf("{\"submitted_ms\":%d}\n", submitted)
 	return nil
 }

@@ -46,7 +46,7 @@ func approvedSource() (*graft.DatabaseTemplate, *snapshotv1.VolumeSnapshot) {
 	return template, snap
 }
 
-func branchClient(t *testing.T, objects ...client.Object) client.WithWatch {
+func branchClient(t testing.TB, objects ...client.Object) client.WithWatch {
 	t.Helper()
 	registry, err := scheme.New()
 	if err != nil {
@@ -73,7 +73,7 @@ func step(t *testing.T, c client.Client, branch *graft.DatabaseBranch, now time.
 	return result
 }
 
-func currentBranch(t *testing.T, c client.Client, branch *graft.DatabaseBranch) *graft.DatabaseBranch {
+func currentBranch(t testing.TB, c client.Client, branch *graft.DatabaseBranch) *graft.DatabaseBranch {
 	t.Helper()
 	var actual graft.DatabaseBranch
 	if err := c.Get(t.Context(), client.ObjectKeyFromObject(branch), &actual); err != nil {

@@ -189,8 +189,14 @@ interrupt_refresh() {
     await_job "$job" Failed
     [[ $(head_uid) == "$first" ]] || fail "interrupted $stage replaced the approved generation"
     check_pin masked-a "$first"
+    local leftovers
+    leftovers=$(runtime get "pod/$candidate" "pod/$candidate-check" "pvc/$candidate" "pvc/$candidate-check" \
+        "volumesnapshot/$candidate" --ignore-not-found -o name)
+    if [[ -n $leftovers ]]; then
+        system logs "job/$job" >&2
+        fail "interrupted $stage left resources: $leftovers"
+    fi
     assert_empty runtime get pods -l graft.dev/template-uid
-    assert_empty runtime get "pvc/$candidate" "pvc/$candidate-check" "volumesnapshot/$candidate" --ignore-not-found
     deadline=$((SECONDS + 60))
     while true; do
         current=$(storage_inventory | sort)

@@ -211,15 +211,20 @@ func rollback(ctx context.Context, c client.Client, objects []client.Object, run
 	var result error
 	for i := len(objects) - 1; i >= 0; i-- {
 		want := objects[i]
+		expectedUID := want.GetUID()
 		err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 2*time.Second, true, func(ctx context.Context) (bool, error) {
 			got := want.DeepCopyObject().(client.Object)
 			if err := c.Get(ctx, client.ObjectKeyFromObject(want), got); err != nil {
 				return true, client.IgnoreNotFound(err)
 			}
-			if got.GetLabels()[runLabel] != run || (want.GetUID() != "" && got.GetUID() != want.GetUID()) {
+			if got.GetLabels()[runLabel] != run || (expectedUID != "" && got.GetUID() != expectedUID) {
 				return true, nil
 			}
 			uid, version := got.GetUID(), got.GetResourceVersion()
+			if uid == "" || version == "" {
+				return false, errors.New("missing rollback identity")
+			}
+			expectedUID = uid
 			err := c.Delete(ctx, got, client.Preconditions{UID: &uid, ResourceVersion: &version})
 			if apierrors.IsConflict(err) {
 				return false, nil

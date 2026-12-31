@@ -2,9 +2,11 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -32,11 +34,12 @@ func main() {
 	if flag.NArg() != 1 || (*gib != 1 && *gib != 10 && *gib != 50) {
 		log.Fatal("usage: report -gib SIZE scale.log")
 	}
-	data, err := os.ReadFile(flag.Arg(0))
+	file, err := os.Open(flag.Arg(0))
 	if err != nil {
 		log.Fatal(err)
 	}
-	r, err := summarize(string(data), *gib)
+	defer file.Close()
+	r, err := summarize(file, *gib)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -58,7 +61,27 @@ func parseTimings(raw string) ([]float64, error) {
 	return times, nil
 }
 
-func summarize(data string, gib int64) (report, error) {
+func parseClone(line string, minBytes, maxBytes, sourceBytes int64) (name, origin string, used int64, err error) {
+	fields := strings.Fields(line)
+	if len(fields) != 4 {
+		return "", "", 0, fmt.Errorf("expected four ZFS fields")
+	}
+	used, usedErr := strconv.ParseInt(fields[1], 10, 64)
+	referenced, refErr := strconv.ParseInt(fields[2], 10, 64)
+	if usedErr != nil || refErr != nil || used < 0 || used > referenced || referenced < minBytes || referenced > maxBytes {
+		return "", "", 0, fmt.Errorf("invalid ZFS allocation")
+	}
+	if used >= sourceBytes {
+		return "", "", 0, fmt.Errorf("%s allocated %d bytes for a %d byte database", fields[0], used, sourceBytes)
+	}
+	source, snapshot, _ := strings.Cut(fields[3], "@")
+	if !strings.HasPrefix(source, "graft/pvc-") || snapshot == "" || source == fields[0] {
+		return "", "", 0, fmt.Errorf("invalid snapshot origin")
+	}
+	return fields[0], fields[3], used, nil
+}
+
+func summarize(input io.Reader, gib int64) (report, error) {
 	r := report{PayloadGiB: gib}
 	minBytes := gib << 30
 	maxBytes := (gib + gib/4 + 2) << 30 // PVC capacity in tools/m1/seed.sh
@@ -66,19 +89,23 @@ func summarize(data string, gib int64) (report, error) {
 	clones := make(map[string]bool)
 	probes := make(map[string]bool)
 	var admitted, isolated, reclaimed bool
-	lines := strings.Split(data, "\n")
-	for i, raw := range lines {
-		line := strings.TrimSpace(raw)
+	var sizeLine int
+	scanner := bufio.NewScanner(input)
+	scanner.Buffer(nil, 1024*1024)
+	for number := 1; scanner.Scan(); number++ {
+		line := strings.TrimSpace(scanner.Text())
 		switch {
-		case line == "source_bytes":
-			if r.DatabaseBytes != 0 || i+2 >= len(lines) {
-				return r, fmt.Errorf("expected one source size")
-			}
-			size, err := strconv.ParseInt(strings.TrimSpace(lines[i+2]), 10, 64)
+		case number == sizeLine:
+			size, err := strconv.ParseInt(line, 10, 64)
 			if err != nil || size < minBytes || size > maxBytes {
 				return r, fmt.Errorf("source size incompatible with %d GiB payload", gib)
 			}
 			r.DatabaseBytes = size
+		case line == "source_bytes":
+			if sizeLine != 0 {
+				return r, fmt.Errorf("expected one source size")
+			}
+			sizeLine = number + 2
 		case line == "100 requests, 10 admitted, 90 rejected by quota":
 			admitted = true
 		case strings.HasPrefix(line, timingPrefix):
@@ -91,29 +118,19 @@ func summarize(data string, gib int64) (report, error) {
 			}
 			r.ReadySeconds = times
 		case strings.HasPrefix(line, "graft/pvc-"):
-			fields := strings.Fields(line)
-			if len(fields) != 4 || clones[fields[0]] {
-				return r, fmt.Errorf("invalid or duplicate clone on line %d", i+1)
+			name, parent, used, err := parseClone(line, minBytes, maxBytes, r.DatabaseBytes)
+			if err != nil {
+				return r, fmt.Errorf("line %d: %w", number, err)
 			}
-			used, usedErr := strconv.ParseInt(fields[1], 10, 64)
-			referenced, refErr := strconv.ParseInt(fields[2], 10, 64)
-			if usedErr != nil || refErr != nil || used < 0 || used > referenced ||
-				referenced < minBytes || referenced > maxBytes {
-				return r, fmt.Errorf("invalid ZFS allocation on line %d", i+1)
+			if len(clones) >= branches || clones[name] || (origin != "" && parent != origin) {
+				return r, fmt.Errorf("unexpected clone on line %d", number)
 			}
-			if used >= r.DatabaseBytes {
-				return r, fmt.Errorf("%s allocated %d bytes for a %d byte database", fields[0], used, r.DatabaseBytes)
-			}
-			source, snapshot, _ := strings.Cut(fields[3], "@")
-			if !strings.HasPrefix(source, "graft/pvc-") || snapshot == "" || source == fields[0] || (origin != "" && fields[3] != origin) {
-				return r, fmt.Errorf("inconsistent snapshot origin on line %d", i+1)
-			}
-			origin = fields[3]
-			clones[fields[0]] = true
+			origin = parent
+			clones[name] = true
 			r.CloneUsedBytes += used
 		case strings.HasPrefix(line, "pod/probe-") && strings.HasSuffix(line, " condition met"):
-			if probes[line] {
-				return r, fmt.Errorf("duplicate probe on line %d", i+1)
+			if len(probes) >= branches || probes[line] {
+				return r, fmt.Errorf("unexpected probe on line %d", number)
 			}
 			probes[line] = true
 		case line == "All ten TLS queries passed. Cross-namespace probe denied.":
@@ -121,6 +138,9 @@ func summarize(data string, gib int64) (report, error) {
 		case line == "Scale, quota reuse, namespace isolation and cleanup passed":
 			reclaimed = true
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return r, fmt.Errorf("read scale log: %w", err)
 	}
 	if !admitted || !isolated || !reclaimed {
 		return r, fmt.Errorf("incomplete scale run: quota=%t, isolation=%t, cleanup=%t", admitted, isolated, reclaimed)

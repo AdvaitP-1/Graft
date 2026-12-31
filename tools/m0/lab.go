@@ -13,15 +13,14 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	pg "github.com/AdvaitP-1/Graft/internal/postgres"
 )
 
 //go:embed pod.yaml
 var podManifest string
 
-const (
-	namespace = "graft-m0"
-	image     = "docker.io/library/postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
-)
+const namespace = "graft-m0"
 
 func run(ctx context.Context, args ...string) (string, error) {
 	return input(ctx, "", args...)
@@ -81,7 +80,7 @@ func (s storage) retireParent(ctx context.Context, dataset string) error {
 }
 
 func (l lab) start(ctx context.Context, name string) error {
-	if _, err := input(ctx, fmt.Sprintf(podManifest, name, image), "kubectl", "create", "-f", "-"); err != nil {
+	if _, err := input(ctx, fmt.Sprintf(podManifest, name, pg.Image), "kubectl", "create", "-f", "-"); err != nil {
 		return err
 	}
 	ready, cancel := context.WithTimeout(ctx, 2*time.Minute)

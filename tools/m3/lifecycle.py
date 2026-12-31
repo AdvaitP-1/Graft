@@ -47,7 +47,7 @@ class Team:
         result = subprocess.run(
             ["./graft", *args, "--namespace", namespace or self.preview, "--output", "json"],
             env={**os.environ, "KUBECONFIG": str(self.config)},
-            capture_output=True, text=True, timeout=100,
+            capture_output=True, text=True, timeout=100, check=False,
         )
         check(result.returncode in codes, f"{self.name} {args[0]} exited {result.returncode}: {result.stderr}")
         return json.loads(result.stdout) if result.returncode == 0 else None
@@ -86,7 +86,7 @@ class Team:
 
 def upgrade_and_race(team, uid):
     refused = subprocess.run(["bash", "tools/helm/uninstall.sh", team.name], capture_output=True,
-                             text=True, timeout=45)
+                             text=True, timeout=45, check=False)
     check(refused.returncode != 0 and "Drain" in refused.stderr, "expected live uninstall refusal")
     system = f"graft-{team.name}-system"
     subprocess.run(["helm", "upgrade", team.name, "charts/graft", "-n", system, "--reuse-values",

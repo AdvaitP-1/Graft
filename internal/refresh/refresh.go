@@ -104,7 +104,7 @@ func (r Runner) Run(ctx context.Context) (err error) {
 	if apierrors.IsConflict(err) {
 		return fmt.Errorf("template publication conflict: %w", err)
 	}
-	uncertain = err != nil
+	uncertain = errors.Is(err, publication.ErrUncertain)
 	return err
 }
 

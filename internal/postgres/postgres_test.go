@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -110,5 +111,11 @@ func TestRejectUnsupportedDataBeforeBoot(t *testing.T) {
 				t.Fatalf("expected %s, got %v: %s", tc.reason, err, out)
 			}
 		})
+	}
+}
+
+func TestPinnedImage(t *testing.T) {
+	if !regexp.MustCompile(`^docker[.]io/library/postgres@sha256:[0-9a-f]{64}$`).MatchString(Image) {
+		t.Fatalf("expected a pinned PostgreSQL image, got %q", Image)
 	}
 }

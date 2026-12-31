@@ -327,7 +327,7 @@ func TestRollbackRechecksOwnershipAfterConflict(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			claim := &core.PersistentVolumeClaim{ObjectMeta: object("ingest", "copy-data")}
 			claim.Labels = map[string]string{runLabel: "run"}
-			base := cluster(t, []client.Object{claim}, nil)
+			base := fake.NewClientBuilder().WithObjects(claim).Build()
 			attempts := 0
 			c := interceptor.NewClient(base, interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -437,4 +437,66 @@ func TestRejectUnverifiedRestoreSizes(t *testing.T) {
 			assertCaptureRejected(t, objects, tt.object, tt.change)
 		})
 	}
+}
+
+func TestRollbackKeepsFirstUIDAfterLostCreateResponse(t *testing.T) {
+	claim := &core.PersistentVolumeClaim{ObjectMeta: object("ingest", "copy-data")}
+	claim.Labels = map[string]string{runLabel: "run"}
+	base := fake.NewClientBuilder().WithObjects(claim).Build()
+	attempted := claim.DeepCopy()
+	attempted.UID = ""
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if obj.GetUID() != claim.UID {
+				t.Fatal("tried to delete the replacement")
+			}
+			if err := c.Delete(ctx, obj, opts...); err != nil {
+				t.Fatal(err)
+			}
+			replacement := claim.DeepCopy()
+			replacement.UID = "other"
+			replacement.ResourceVersion = ""
+			if err := c.Create(ctx, replacement); err != nil {
+				t.Fatal(err)
+			}
+			return apierrors.NewConflict(core.Resource("persistentvolumeclaims"), obj.GetName(), errors.New("replaced"))
+		},
+	})
+	if err := rollback(t.Context(), c, []client.Object{attempted}, "run"); err != nil {
+		t.Fatal(err)
+	}
+	var current core.PersistentVolumeClaim
+	if err := base.Get(t.Context(), client.ObjectKeyFromObject(claim), &current); err != nil || current.UID != "other" {
+		t.Fatalf("replacement missing: %v", err)
+	}
+}
+
+func TestRestoreRejectsUnexpectedMemberOnLaterPage(t *testing.T) {
+	c := interceptor.NewClient(cluster(t, fixture(), nil), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			snapshots, ok := list.(*snap.VolumeSnapshotList)
+			if !ok {
+				return c.List(ctx, list, opts...)
+			}
+			options := new(client.ListOptions).ApplyOptions(opts)
+			if options.Namespace != plan().Namespace || options.Limit == 0 {
+				t.Error("expected bounded snapshot list")
+			}
+			if options.Continue == "next" {
+				snapshots.Items = []snap.VolumeSnapshot{{ObjectMeta: object(plan().Namespace, "extra"), Status: &snap.VolumeSnapshotStatus{VolumeGroupSnapshotName: new(plan().Name)}}}
+				return nil
+			}
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			snapshots.Continue = "next"
+			return nil
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := Restore(ctx, c, plan()); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected invalid owner rejection, got %v", err)
+	}
+	assertGone(t, c)
 }

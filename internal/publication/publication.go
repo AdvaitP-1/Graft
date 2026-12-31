@@ -4,10 +4,12 @@ package publication
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
+	"github.com/AdvaitP-1/Graft/internal/inventory"
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,8 +17,9 @@ import (
 )
 
 var (
-	ErrInUse   = errors.New("snapshot generation is still in use")
-	errUnknown = errors.New("unknown snapshot generation")
+	ErrUncertain = errors.New("publication outcome unknown")
+	ErrInUse     = errors.New("snapshot generation is still in use")
+	errUnknown   = errors.New("unknown snapshot generation")
 )
 
 const maxHistory = 128
@@ -79,7 +82,11 @@ func Publish(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, sn
 		SnapshotRef: snap.Name, SnapshotUID: string(snap.UID),
 		PublishedAt: metav1.NewTime(now), ExpiresAt: metav1.NewTime(expiresAt),
 	}
-	return c.Status().Update(ctx, next)
+	err := c.Status().Update(ctx, next)
+	if err != nil && !apierrors.IsConflict(err) {
+		return fmt.Errorf("%w: %w", ErrUncertain, err)
+	}
+	return err
 }
 
 func Revoke(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, uid string) error {
@@ -131,22 +138,14 @@ func WalkPins(ctx context.Context, c client.Reader, previewNamespace string, vis
 	if previewNamespace == "" {
 		return errors.New("expected a preview namespace")
 	}
-	options := &client.ListOptions{Namespace: previewNamespace, Limit: 500}
-	for {
-		var branches graft.DatabaseBranchList
-		if err := c.List(ctx, &branches, options); err != nil {
-			return err
-		}
+	return inventory.Walk(ctx, c, func(branches *graft.DatabaseBranchList) error {
 		for i := range branches.Items {
 			if branch := &branches.Items[i]; branch.Status.SnapshotUID != "" {
 				visit(branch)
 			}
 		}
-		if branches.Continue == "" {
-			return nil
-		}
-		options.Continue = branches.Continue
-	}
+		return nil
+	}, client.InNamespace(previewNamespace))
 }
 
 // Retire forgets a previous generation only after both its branches and snapshot are gone.

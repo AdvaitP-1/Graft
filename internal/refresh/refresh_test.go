@@ -36,7 +36,7 @@ func pilot(t *testing.T, hooks interceptor.Funcs) Runner {
 }
 
 func TestRefreshBoundaries(t *testing.T) {
-	for _, failure := range []string{"none", "build", "snapshot", "verify", "conflict", "lost response"} {
+	for _, failure := range []string{"none", "build", "snapshot", "verify", "expired", "conflict", "lost response"} {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
 			var verified bool
@@ -97,6 +97,9 @@ func TestRefreshBoundaries(t *testing.T) {
 				},
 			}
 			r := pilot(t, hooks)
+			if failure == "expired" {
+				r.FreshFor = time.Nanosecond
+			}
 			ctx := t.Context()
 			err := r.Run(ctx)
 			if (err == nil) != (failure == "none") {

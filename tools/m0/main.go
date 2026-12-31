@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	pg "github.com/AdvaitP-1/Graft/internal/postgres"
 )
 
 const rows = 100_000
@@ -58,7 +60,7 @@ func execute() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
 	defer cancel()
 	l := lab{disk: storage{run: run, input: input, pool: "graft"}, db: postgres{run: run, input: input}}
-	r := report{Image: image, Rows: rows}
+	r := report{Image: pg.Image, Rows: rows}
 	r.Initial, err = l.disk.inventory(ctx)
 	if err != nil {
 		return err
@@ -218,7 +220,7 @@ func (l lab) probe(ctx context.Context, r *report) error {
 		return err
 	}
 	r.SnapshotMS = time.Since(start).Milliseconds()
-	if _, err := run(ctx, "k3s", "crictl", "rmi", image); err != nil {
+	if _, err := run(ctx, "k3s", "crictl", "rmi", pg.Image); err != nil {
 		return err
 	}
 

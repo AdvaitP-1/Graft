@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 [[ $(hostname) == lima-graft-m0-* ]] || exit 1
+PG_IMAGE=$(<internal/postgres/image.txt)
+export PG_IMAGE
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 
 preview() { kubectl -n graft-preview "$@"; }

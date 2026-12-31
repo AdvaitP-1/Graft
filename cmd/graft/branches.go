@@ -17,7 +17,10 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-const requestKey = "graft.dev/request-id"
+const (
+	requestKey   = "graft.dev/request-id"
+	listPageSize = 100
+)
 
 var (
 	errConflict = errors.New("branch conflict")
@@ -54,15 +57,24 @@ func (o options) client() (*branches, error) {
 
 func (o options) execute(ctx context.Context, c *branches) ([]result, error) {
 	if o.command == "list" {
-		list, err := c.List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, err
+		rows := make([]result, 0)
+		opts := metav1.ListOptions{Limit: listPageSize}
+		for {
+			list, err := c.List(ctx, opts)
+			if err != nil {
+				return nil, err
+			}
+			for i := range list.Items {
+				rows = append(rows, describe(&list.Items[i]))
+			}
+			if list.Continue == "" {
+				return rows, nil
+			}
+			if list.Continue == opts.Continue {
+				return nil, errors.New("branch list did not advance")
+			}
+			opts.Continue = list.Continue
 		}
-		rows := make([]result, 0, len(list.Items))
-		for i := range list.Items {
-			rows = append(rows, describe(&list.Items[i]))
-		}
-		return rows, nil
 	}
 
 	var branch *graft.DatabaseBranch

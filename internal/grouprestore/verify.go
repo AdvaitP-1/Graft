@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/AdvaitP-1/Graft/internal/inventory"
 	group "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumegroupsnapshot/v1"
 	snap "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	core "k8s.io/api/core/v1"
@@ -62,14 +63,14 @@ func boundVolume(ctx context.Context, c client.Reader, claim *core.PersistentVol
 
 func (p Plan) sources(ctx context.Context, c client.Reader, driver string) (map[string]sourceVolume, error) {
 	var claims core.PersistentVolumeClaimList
-	if err := c.List(ctx, &claims, client.InNamespace(p.Namespace), client.MatchingLabels(p.Selector)); err != nil {
+	if err := c.List(ctx, &claims, client.InNamespace(p.Namespace), client.MatchingLabels(p.Selector), client.Limit(len(p.Volumes)+1)); err != nil {
 		return nil, err
 	}
 	expected := map[string]types.UID{}
 	for _, v := range p.Volumes {
 		expected[v.Source] = v.UID
 	}
-	if len(claims.Items) != len(expected) {
+	if claims.Continue != "" || len(claims.Items) != len(expected) {
 		return nil, errors.New("selector did not match exact source set")
 	}
 	result := map[string]sourceVolume{}
@@ -174,41 +175,45 @@ func (a capture) expectedMembers(g *group.VolumeGroupSnapshot, gc *group.VolumeG
 }
 
 func (a capture) resolve(ctx context.Context, c client.Reader, g *group.VolumeGroupSnapshot, expected map[string]member) (map[string]member, error) {
-	var list snap.VolumeSnapshotList
-	if err := c.List(ctx, &list, client.InNamespace(g.Namespace)); err != nil {
+	members := map[string]member{}
+	pending := false
+	err := inventory.Walk(ctx, c, func(list *snap.VolumeSnapshotList) error {
+		for i := range list.Items {
+			s := &list.Items[i]
+			if !belongsTo(s, g) {
+				if s.Status != nil && value(s.Status.VolumeGroupSnapshotName) == g.Name {
+					return fmt.Errorf("invalid group owner for %s", s.Name)
+				}
+				continue
+			}
+			source := value(s.Spec.Source.PersistentVolumeClaimName)
+			m, ok := expected[source]
+			if !ok || members[source].uid != "" || s.DeletionTimestamp != nil || s.Spec.Source.VolumeSnapshotContentName != nil || s.Status != nil && s.Status.Error != nil {
+				return fmt.Errorf("invalid group member %s", s.Name)
+			}
+			if s.Status == nil || !value(s.Status.ReadyToUse) || s.Status.VolumeGroupSnapshotName == nil {
+				pending = true
+				continue
+			}
+			if *s.Status.VolumeGroupSnapshotName != g.Name {
+				return fmt.Errorf("wrong group for snapshot %s", s.Name)
+			}
+			var content snap.VolumeSnapshotContent
+			if err := c.Get(ctx, client.ObjectKey{Name: value(s.Status.BoundVolumeSnapshotContentName)}, &content); err != nil {
+				return err
+			}
+			if !m.valid(s, &content, a.driver) {
+				return fmt.Errorf("invalid member binding for %s", source)
+			}
+			m.name, m.uid, m.contentUID = s.Name, s.UID, content.UID
+			members[source] = m
+		}
+		return nil
+	}, client.InNamespace(g.Namespace))
+	if err != nil {
 		return nil, err
 	}
-	members := map[string]member{}
-	for i := range list.Items {
-		s := &list.Items[i]
-		if !belongsTo(s, g) {
-			if s.Status != nil && value(s.Status.VolumeGroupSnapshotName) == g.Name {
-				return nil, fmt.Errorf("invalid group owner for %s", s.Name)
-			}
-			continue
-		}
-		source := value(s.Spec.Source.PersistentVolumeClaimName)
-		m, ok := expected[source]
-		if !ok || members[source].uid != "" || s.DeletionTimestamp != nil || s.Spec.Source.VolumeSnapshotContentName != nil || s.Status != nil && s.Status.Error != nil {
-			return nil, fmt.Errorf("invalid group member %s", s.Name)
-		}
-		if s.Status == nil || !value(s.Status.ReadyToUse) || s.Status.VolumeGroupSnapshotName == nil {
-			return nil, nil
-		}
-		if *s.Status.VolumeGroupSnapshotName != g.Name {
-			return nil, fmt.Errorf("wrong group for snapshot %s", s.Name)
-		}
-		var content snap.VolumeSnapshotContent
-		if err := c.Get(ctx, client.ObjectKey{Name: value(s.Status.BoundVolumeSnapshotContentName)}, &content); err != nil {
-			return nil, err
-		}
-		if !m.valid(s, &content, a.driver) {
-			return nil, fmt.Errorf("invalid member binding for %s", source)
-		}
-		m.name, m.uid, m.contentUID = s.Name, s.UID, content.UID
-		members[source] = m
-	}
-	if len(members) != len(expected) {
+	if pending || len(members) != len(expected) {
 		return nil, nil
 	}
 	return members, nil

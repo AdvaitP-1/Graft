@@ -151,7 +151,7 @@ func (c cluster) observe(p *checkpoint, prior checkpoint) error {
 	return s.check(p, prior)
 }
 
-func ready(p core.Pod) bool {
+func ready(p *core.Pod) bool {
 	for _, c := range p.Status.Conditions {
 		if c.Type == core.PodReady && c.Status == core.ConditionTrue {
 			return p.UID != "" && p.DeletionTimestamp == nil
@@ -160,26 +160,36 @@ func ready(p core.Pod) bool {
 	return false
 }
 
-func (s state) check(p *checkpoint, prior checkpoint) error {
-	uid := string(s.branch.UID)
-	name := "graft-" + uid
-	if !ready(s.client) || s.client.Spec.NodeName != p.Inventory.Control.Node || s.client.Labels["graft.dev/client"] != uid {
-		return errors.New("expected a ready branch client on the surviving control host")
-	}
-	var consumers []core.Pod
-	for _, pod := range s.pods.Items {
+func (s *state) soleConsumer(claim string) *core.Pod {
+	var consumer *core.Pod
+	for i := range s.pods.Items {
+		pod := &s.pods.Items[i]
 		for _, v := range pod.Spec.Volumes {
-			if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == name {
-				consumers = append(consumers, pod)
-				break
+			if v.PersistentVolumeClaim == nil || v.PersistentVolumeClaim.ClaimName != claim {
+				continue
 			}
+			if consumer != nil {
+				return nil
+			}
+			consumer = pod
+			break
 		}
 	}
-	if len(consumers) != 1 || consumers[0].Name != name || !ready(consumers[0]) {
+	return consumer
+}
+
+func (s *state) check(p *checkpoint, prior checkpoint) error {
+	uid := string(s.branch.UID)
+	name := "graft-" + uid
+	if !ready(&s.client) || s.client.Spec.NodeName != p.Inventory.Control.Node || s.client.Labels["graft.dev/client"] != uid {
+		return errors.New("expected a ready branch client on the surviving control host")
+	}
+	consumer := s.soleConsumer(name)
+	if consumer == nil || consumer.Name != name || !ready(consumer) {
 		return errors.New("expected one ready consumer of the branch claim")
 	}
-	p.WriterNode = consumers[0].Spec.NodeName
-	p.WriterUID = string(consumers[0].UID)
+	p.WriterNode = consumer.Spec.NodeName
+	p.WriterUID = string(consumer.UID)
 	writer := p.expectedWriter()
 	expectReplacement := writer != p.Inventory.Writer && p.Phase == "degraded"
 	replaced := prior.Phase != "" && p.WriterUID != prior.WriterUID
@@ -189,7 +199,7 @@ func (s state) check(p *checkpoint, prior checkpoint) error {
 	return s.storage(p, prior, writer)
 }
 
-func (s state) storage(p *checkpoint, prior checkpoint, writer host) error {
+func (s *state) storage(p *checkpoint, prior checkpoint, writer host) error {
 	uid := string(s.branch.UID)
 	name := "graft-" + uid
 	ref := s.pv.Spec.ClaimRef
@@ -205,8 +215,16 @@ func (s state) storage(p *checkpoint, prior checkpoint, writer host) error {
 	if p.Identity.VolumeUID == "" || s.volume.Metadata.DeletionTimestamp != nil || (prior.Phase != "" && prior.Identity != p.Identity) {
 		return errors.New("branch, client or storage identity changed")
 	}
+	if err := s.checkAttachment(writer); err != nil {
+		return err
+	}
+	return s.checkReplicas(p, writer)
+}
+
+func (s *state) checkAttachment(writer host) error {
 	count := 0
-	for _, a := range s.attachments.Items {
+	for i := range s.attachments.Items {
+		a := &s.attachments.Items[i]
 		if pv := a.Spec.Source.PersistentVolumeName; pv != nil && *pv == s.pv.Name {
 			count++
 			if a.Spec.Attacher != "driver.longhorn.io" || a.Spec.NodeName != writer.Node || !a.Status.Attached || a.DeletionTimestamp != nil {
@@ -217,6 +235,10 @@ func (s state) storage(p *checkpoint, prior checkpoint, writer host) error {
 	if count != 1 {
 		return errors.New("expected one volume attachment")
 	}
+	return nil
+}
+
+func (s *state) checkReplicas(p *checkpoint, writer host) error {
 	health := "healthy"
 	a, b := p.Inventory.Writer, p.Inventory.Standby
 	expected := map[string]string{a.Node: a.DiskID, b.Node: b.DiskID}

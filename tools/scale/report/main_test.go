@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func scaleLog() string {
@@ -25,7 +28,7 @@ Seconds from creation to Ready, sorted (whole seconds): [2.0, 2.0, 2.0, 3.0, 3.0
 }
 
 func TestSummarize(t *testing.T) {
-	r, err := summarize(scaleLog(), 50)
+	r, err := summarize(strings.NewReader(scaleLog()), 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,15 +63,23 @@ func TestRejectIncompleteMeasurements(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := strings.Replace(log, tc.from, tc.to, 1)
-			if _, err := summarize(bad, 50); err == nil {
+			if _, err := summarize(strings.NewReader(bad), 50); err == nil {
 				t.Fatal("accepted invalid measurements")
 			}
 		})
 	}
-	if _, err := summarize(log+log, 50); err == nil {
+	if _, err := summarize(strings.NewReader(log+log), 50); err == nil {
 		t.Fatal("accepted duplicate runs")
 	}
-	if _, err := summarize(log, 10); err == nil {
+	if _, err := summarize(strings.NewReader(log), 10); err == nil {
 		t.Fatal("accepted unexpected payload size")
+	}
+}
+
+func TestRejectReadErrorAfterValidSummary(t *testing.T) {
+	errRead := errors.New("lost log stream")
+	stream := io.MultiReader(strings.NewReader(scaleLog()), iotest.ErrReader(errRead))
+	if _, err := summarize(stream, 50); !errors.Is(err, errRead) {
+		t.Fatalf("expected read failure, got %v", err)
 	}
 }

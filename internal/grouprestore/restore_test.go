@@ -141,9 +141,12 @@ func TestRejectUnsafeCaptureBeforeRestoring(t *testing.T) {
 		change       func(client.Object)
 	}{
 		{"driver mismatch", "group", func(o client.Object) { o.(*group.VolumeGroupSnapshotClass).Driver = "other" }},
+		{"missing reclaim policy", "immediate", func(o client.Object) { o.(*storage.StorageClass).ReclaimPolicy = nil }},
+		{"missing binding mode", "immediate", func(o client.Object) { o.(*storage.StorageClass).VolumeBindingMode = nil }},
 		{"delayed binding", "immediate", func(o client.Object) {
 			o.(*storage.StorageClass).VolumeBindingMode = new(storage.VolumeBindingWaitForFirstConsumer)
 		}},
+		{"duplicate source handle", "pv-wal", func(o client.Object) { o.(*core.PersistentVolume).Spec.CSI.VolumeHandle = "volume-data" }},
 		{"replaced source", "data", func(o client.Object) { o.SetUID("another") }},
 		{"block claim", "wal", func(o client.Object) {
 			o.(*core.PersistentVolumeClaim).Spec.VolumeMode = new(core.PersistentVolumeBlock)
@@ -290,6 +293,8 @@ func TestRejectInvalidPlanBeforeDiscovery(t *testing.T) {
 
 func TestRejectMutatedRestoreBindings(t *testing.T) {
 	for name, change := range map[string]func(*core.PersistentVolumeClaim){
+		"missing source":    func(c *core.PersistentVolumeClaim) { c.Spec.DataSource = nil },
+		"wrong source kind": func(c *core.PersistentVolumeClaim) { c.Spec.DataSource.Kind = "PersistentVolumeClaim" },
 		"undersized": func(c *core.PersistentVolumeClaim) {
 			c.Spec.Resources.Requests[core.ResourceStorage] = resource.MustParse("1Mi")
 		},
@@ -320,6 +325,34 @@ func TestRejectMutatedRestoreBindings(t *testing.T) {
 			assertGone(t, c)
 		})
 	}
+}
+
+func TestRestoreRollsBackIfMemberContentIsReplacedAfterBinding(t *testing.T) {
+	created := 0
+	base := cluster(t, fixture(), func(o client.Object) error {
+		if _, ok := o.(*core.PersistentVolumeClaim); ok {
+			created++
+		}
+		return nil
+	})
+	p := plan()
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if key.Name == "content-wal" && created == len(p.Volumes) {
+				obj.SetUID("replacement")
+			}
+			return nil
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := Restore(ctx, c, p); err == nil || err.Error() != "group changed during restore" {
+		t.Fatalf("expected changed member identity rejection, got %v", err)
+	}
+	assertGone(t, c)
 }
 
 func TestRollbackRechecksOwnershipAfterConflict(t *testing.T) {

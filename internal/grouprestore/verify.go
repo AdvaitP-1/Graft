@@ -83,22 +83,29 @@ func (p Plan) sources(ctx context.Context, c client.Reader, driver string) (map[
 		if err != nil {
 			return nil, err
 		}
-		handle := pv.Spec.CSI.VolumeHandle
-		if _, exists := result[handle]; exists {
-			return nil, errors.New("duplicate source volume handle")
+		if err := recordSource(result, claim, pv); err != nil {
+			return nil, err
 		}
-		source := sourceVolume{name: claim.Name}
-		if driver == longhornDriver {
-			capacity := claim.Status.Capacity.Storage()
-			bytes, exact := capacity.AsInt64()
-			if !exact || bytes <= 0 || capacity.Cmp(*pv.Spec.Capacity.Storage()) != 0 {
-				return nil, fmt.Errorf("unverified source capacity for %s", claim.Name)
-			}
-			source.capacity = bytes
-		}
-		result[handle] = source
 	}
 	return result, nil
+}
+
+func recordSource(sources map[string]sourceVolume, claim *core.PersistentVolumeClaim, pv *core.PersistentVolume) error {
+	handle := pv.Spec.CSI.VolumeHandle
+	if _, exists := sources[handle]; exists {
+		return errors.New("duplicate source volume handle")
+	}
+	source := sourceVolume{name: claim.Name}
+	if pv.Spec.CSI.Driver == longhornDriver {
+		capacity := claim.Status.Capacity.Storage()
+		bytes, exact := capacity.AsInt64()
+		if !exact || bytes <= 0 || capacity.Cmp(*pv.Spec.Capacity.Storage()) != 0 {
+			return fmt.Errorf("unverified source capacity for %s", claim.Name)
+		}
+		source.capacity = bytes
+	}
+	sources[handle] = source
+	return nil
 }
 
 // A nil result with no error means the CSI controllers have not finished binding.
@@ -107,10 +114,7 @@ func (a capture) inspect(ctx context.Context, c client.Reader) (map[string]membe
 	if err := c.Get(ctx, client.ObjectKey{Name: a.plan.Name, Namespace: a.plan.Namespace}, &g); err != nil {
 		return nil, err
 	}
-	selector := g.Spec.Source.Selector
-	if g.UID != a.uid || g.DeletionTimestamp != nil || selector == nil || len(selector.MatchExpressions) != 0 ||
-		!maps.Equal(a.plan.Selector, selector.MatchLabels) || value(g.Spec.VolumeGroupSnapshotClassName) != a.plan.GroupClass ||
-		g.Status != nil && g.Status.Error != nil {
+	if !a.matchesGroup(&g) {
 		return nil, errors.New("group snapshot changed or failed")
 	}
 	if g.Status == nil || !value(g.Status.ReadyToUse) {
@@ -134,16 +138,32 @@ func (a capture) inspect(ctx context.Context, c client.Reader) (map[string]membe
 	return a.resolve(ctx, c, &g, expected)
 }
 
+func (a capture) matchesGroup(g *group.VolumeGroupSnapshot) bool {
+	selector := g.Spec.Source.Selector
+	return g.UID == a.uid && g.DeletionTimestamp == nil && selector != nil && len(selector.MatchExpressions) == 0 &&
+		maps.Equal(a.plan.Selector, selector.MatchLabels) && value(g.Spec.VolumeGroupSnapshotClassName) == a.plan.GroupClass &&
+		(g.Status == nil || g.Status.Error == nil)
+}
+
+func (a capture) matchesContent(g *group.VolumeGroupSnapshot, gc *group.VolumeGroupSnapshotContent) bool {
+	spec := &gc.Spec
+	return gc.UID != "" && gc.DeletionTimestamp == nil && matches(&spec.VolumeGroupSnapshotRef, g) && spec.Driver == a.driver &&
+		value(spec.VolumeGroupSnapshotClassName) == a.plan.GroupClass && spec.DeletionPolicy == snap.VolumeSnapshotContentDelete &&
+		spec.Source.GroupSnapshotHandles == nil && slices.Equal(slices.Sorted(maps.Keys(a.sources)), slices.Sorted(slices.Values(spec.Source.VolumeHandles)))
+}
+
 func (a capture) expectedMembers(g *group.VolumeGroupSnapshot, gc *group.VolumeGroupSnapshotContent) (map[string]member, error) {
-	if gc.UID == "" || gc.DeletionTimestamp != nil || !matches(&gc.Spec.VolumeGroupSnapshotRef, g) || gc.Spec.Driver != a.driver ||
-		value(gc.Spec.VolumeGroupSnapshotClassName) != a.plan.GroupClass || gc.Spec.DeletionPolicy != snap.VolumeSnapshotContentDelete ||
-		gc.Spec.Source.GroupSnapshotHandles != nil || !slices.Equal(slices.Sorted(maps.Keys(a.sources)), slices.Sorted(slices.Values(gc.Spec.Source.VolumeHandles))) {
+	if !a.matchesContent(g, gc) {
 		return nil, errors.New("invalid group content binding")
 	}
 	status := gc.Status
 	if status == nil || !value(status.ReadyToUse) || status.Error != nil || value(status.VolumeGroupSnapshotHandle) == "" || len(status.VolumeSnapshotInfoList) != len(a.sources) {
 		return nil, errors.New("incomplete group content")
 	}
+	return a.membersFromStatus(gc.UID, status)
+}
+
+func (a capture) membersFromStatus(contentUID types.UID, status *group.VolumeGroupSnapshotContentStatus) (map[string]member, error) {
 	expected := map[string]member{}
 	seen := map[string]bool{}
 	fromCapacity := a.driver == longhornDriver && !slices.ContainsFunc(status.VolumeSnapshotInfoList, func(info group.VolumeSnapshotInfo) bool {
@@ -168,7 +188,7 @@ func (a capture) expectedMembers(g *group.VolumeGroupSnapshot, gc *group.VolumeG
 			bytes:           size,
 			fromCapacity:    fromCapacity,
 			groupHandle:     *status.VolumeGroupSnapshotHandle,
-			groupContentUID: gc.UID,
+			groupContentUID: contentUID,
 		}
 	}
 	return expected, nil
@@ -188,24 +208,17 @@ func (a capture) resolve(ctx context.Context, c client.Reader, g *group.VolumeGr
 			}
 			source := value(s.Spec.Source.PersistentVolumeClaimName)
 			m, ok := expected[source]
-			if !ok || members[source].uid != "" || s.DeletionTimestamp != nil || s.Spec.Source.VolumeSnapshotContentName != nil || s.Status != nil && s.Status.Error != nil {
+			if !ok || members[source].uid != "" {
 				return fmt.Errorf("invalid group member %s", s.Name)
 			}
-			if s.Status == nil || !value(s.Status.ReadyToUse) || s.Status.VolumeGroupSnapshotName == nil {
+			ready, err := m.bind(ctx, c, s, g.Name, a.driver)
+			if err != nil {
+				return err
+			}
+			if !ready {
 				pending = true
 				continue
 			}
-			if *s.Status.VolumeGroupSnapshotName != g.Name {
-				return fmt.Errorf("wrong group for snapshot %s", s.Name)
-			}
-			var content snap.VolumeSnapshotContent
-			if err := c.Get(ctx, client.ObjectKey{Name: value(s.Status.BoundVolumeSnapshotContentName)}, &content); err != nil {
-				return err
-			}
-			if !m.valid(s, &content, a.driver) {
-				return fmt.Errorf("invalid member binding for %s", source)
-			}
-			m.name, m.uid, m.contentUID = s.Name, s.UID, content.UID
 			members[source] = m
 		}
 		return nil
@@ -219,6 +232,27 @@ func (a capture) resolve(ctx context.Context, c client.Reader, g *group.VolumeGr
 	return members, nil
 }
 
+func (m *member) bind(ctx context.Context, c client.Reader, s *snap.VolumeSnapshot, groupName, driver string) (bool, error) {
+	if s.DeletionTimestamp != nil || s.Spec.Source.VolumeSnapshotContentName != nil || s.Status != nil && s.Status.Error != nil {
+		return false, fmt.Errorf("invalid group member %s", s.Name)
+	}
+	if s.Status == nil || !value(s.Status.ReadyToUse) || s.Status.VolumeGroupSnapshotName == nil {
+		return false, nil
+	}
+	if *s.Status.VolumeGroupSnapshotName != groupName {
+		return false, fmt.Errorf("wrong group for snapshot %s", s.Name)
+	}
+	var content snap.VolumeSnapshotContent
+	if err := c.Get(ctx, client.ObjectKey{Name: value(s.Status.BoundVolumeSnapshotContentName)}, &content); err != nil {
+		return false, err
+	}
+	if !m.valid(s, &content, driver) {
+		return false, fmt.Errorf("invalid member binding for %s", value(s.Spec.Source.PersistentVolumeClaimName))
+	}
+	m.name, m.uid, m.contentUID = s.Name, s.UID, content.UID
+	return true, nil
+}
+
 func belongsTo(s *snap.VolumeSnapshot, g *group.VolumeGroupSnapshot) bool {
 	for _, owner := range s.OwnerReferences {
 		if owner.Kind == "VolumeGroupSnapshot" && owner.APIVersion == group.SchemeGroupVersion.String() && owner.Name == g.Name && owner.UID == g.UID {
@@ -229,12 +263,16 @@ func belongsTo(s *snap.VolumeSnapshot, g *group.VolumeGroupSnapshot) bool {
 }
 
 func (m member) valid(s *snap.VolumeSnapshot, c *snap.VolumeSnapshotContent, driver string) bool {
-	spec, status := c.Spec, c.Status
+	spec := &c.Spec
 	return c.UID != "" && c.DeletionTimestamp == nil && matches(&spec.VolumeSnapshotRef, s) &&
 		value(spec.SourceVolumeMode) != core.PersistentVolumeBlock && spec.Driver == driver && spec.DeletionPolicy == snap.VolumeSnapshotContentDelete &&
 		spec.Source.SnapshotHandle == nil && value(spec.Source.VolumeHandle) == m.sourceHandle &&
-		status != nil && status.Error == nil && value(status.ReadyToUse) && value(status.VolumeGroupSnapshotHandle) == m.groupHandle &&
-		value(status.SnapshotHandle) == m.snapshotHandle && m.validSizes(s.Status, status)
+		m.validStatus(s.Status, c.Status)
+}
+
+func (m member) validStatus(snapshot *snap.VolumeSnapshotStatus, status *snap.VolumeSnapshotContentStatus) bool {
+	return status != nil && status.Error == nil && value(status.ReadyToUse) && value(status.VolumeGroupSnapshotHandle) == m.groupHandle &&
+		value(status.SnapshotHandle) == m.snapshotHandle && m.validSizes(snapshot, status)
 }
 
 func (m member) validSizes(snapshot *snap.VolumeSnapshotStatus, content *snap.VolumeSnapshotContentStatus) bool {

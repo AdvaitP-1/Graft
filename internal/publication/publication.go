@@ -44,20 +44,8 @@ func Publish(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, sn
 	if err := validate(t); err != nil {
 		return err
 	}
-	if snap.Namespace != t.Namespace || snap.Name == "" || snap.UID == "" ||
-		snap.Status == nil || snap.Status.BoundVolumeSnapshotContentName == nil || *snap.Status.BoundVolumeSnapshotContentName == "" {
-		return errors.New("expected a bound snapshot in the template namespace")
-	}
-	var current snapshotv1.VolumeSnapshot
-	if err := c.Get(ctx, client.ObjectKeyFromObject(snap), &current); err != nil {
+	if err := verifySnapshot(ctx, c, t.Namespace, snap); err != nil {
 		return err
-	}
-	s := current.Status
-	if current.UID != snap.UID || !current.DeletionTimestamp.IsZero() ||
-		s == nil || s.Error != nil || s.ReadyToUse == nil || !*s.ReadyToUse ||
-		s.BoundVolumeSnapshotContentName == nil || *s.BoundVolumeSnapshotContentName != *snap.Status.BoundVolumeSnapshotContentName ||
-		s.RestoreSize == nil || s.RestoreSize.Sign() <= 0 {
-		return errors.New("snapshot changed or cannot be restored")
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -87,6 +75,27 @@ func Publish(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, sn
 		return fmt.Errorf("%w: %w", ErrUncertain, err)
 	}
 	return err
+}
+
+func verifySnapshot(ctx context.Context, c client.Reader, namespace string, snap *snapshotv1.VolumeSnapshot) error {
+	if snap.Namespace != namespace || snap.Name == "" || snap.UID == "" ||
+		snap.Status == nil || snap.Status.BoundVolumeSnapshotContentName == nil || *snap.Status.BoundVolumeSnapshotContentName == "" {
+		return errors.New("expected a bound snapshot in the template namespace")
+	}
+	var current snapshotv1.VolumeSnapshot
+	if err := c.Get(ctx, client.ObjectKeyFromObject(snap), &current); err != nil {
+		return err
+	}
+	if current.UID != snap.UID || !current.DeletionTimestamp.IsZero() || !restorable(current.Status, *snap.Status.BoundVolumeSnapshotContentName) {
+		return errors.New("snapshot changed or cannot be restored")
+	}
+	return nil
+}
+
+func restorable(s *snapshotv1.VolumeSnapshotStatus, content string) bool {
+	return s != nil && s.Error == nil && s.ReadyToUse != nil && *s.ReadyToUse &&
+		s.BoundVolumeSnapshotContentName != nil && *s.BoundVolumeSnapshotContentName == content &&
+		s.RestoreSize != nil && s.RestoreSize.Sign() > 0
 }
 
 func Revoke(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, uid string) error {

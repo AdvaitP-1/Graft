@@ -69,14 +69,28 @@ func TestPublishRejectsUnrestorableSnapshots(t *testing.T) {
 			actual := s.DeepCopy()
 			change(actual)
 			c, template := setup(t, actual)
-			if err := Publish(t.Context(), c, template, s, time.Now().Add(time.Hour)); err == nil {
-				t.Fatal("unexpected publication")
+			if err := Publish(t.Context(), c, template, s, time.Now().Add(time.Hour)); err == nil || errors.Is(err, ErrUncertain) {
+				t.Fatalf("expected definitive rejection, got %v", err)
 			}
 			read(t, c, template)
 			if template.Status.Active != nil {
 				t.Fatal("head changed")
 			}
 		})
+	}
+}
+
+func TestPublishRequiresPreviouslyObservedBinding(t *testing.T) {
+	s := candidate("next")
+	c, template := setup(t, s.DeepCopy())
+	s.Status.BoundVolumeSnapshotContentName = nil
+	err := Publish(t.Context(), c, template, s, time.Now().Add(time.Hour))
+	if err == nil || errors.Is(err, ErrUncertain) {
+		t.Fatalf("expected rejection before status update, got %v", err)
+	}
+	read(t, c, template)
+	if template.Status.Active != nil {
+		t.Fatal("published a binding absent from the verified candidate")
 	}
 }
 
@@ -93,7 +107,7 @@ func TestPublicationPreservesPreviousGenerationUntilReleased(t *testing.T) {
 	if err := Publish(ctx, c, template, one, expires); err != nil {
 		t.Fatal(err)
 	}
-	if err := Publish(ctx, c, template, two, expires); !apierrors.IsConflict(err) {
+	if err := Publish(ctx, c, template, two, expires); !apierrors.IsConflict(err) || errors.Is(err, ErrUncertain) {
 		t.Fatalf("stale build: %v", err)
 	}
 	read(t, c, template)

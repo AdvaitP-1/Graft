@@ -49,34 +49,19 @@ func Restore(ctx context.Context, c client.Client, p Plan) (err error) {
 	if err != nil {
 		return err
 	}
-	run := rand.Text()
-	meta := func(name string) metav1.ObjectMeta {
-		return metav1.ObjectMeta{Name: name, Namespace: p.Namespace, Labels: map[string]string{runLabel: run}}
-	}
-	var attempted []client.Object
-	create := func(o client.Object) error {
-		// An interrupted Create may have reached the API server.
-		attempted = append(attempted, o)
-		if err := c.Create(ctx, o); err != nil {
-			return err
-		}
-		if o.GetUID() == "" || o.GetLabels()[runLabel] != run {
-			return fmt.Errorf("missing identity for %s", o.GetName())
-		}
-		return nil
-	}
+	run := restoreRun{id: rand.Text(), namespace: p.Namespace}
 	defer func() {
 		if err != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			err = errors.Join(err, rollback(cleanup, c, attempted, run))
+			err = errors.Join(err, rollback(cleanup, c, run.attempted, run.id))
 		}
 	}()
-	g := &group.VolumeGroupSnapshot{ObjectMeta: meta(p.Name), Spec: group.VolumeGroupSnapshotSpec{
+	g := &group.VolumeGroupSnapshot{ObjectMeta: run.metadata(p.Name), Spec: group.VolumeGroupSnapshotSpec{
 		VolumeGroupSnapshotClassName: &p.GroupClass,
 		Source:                       group.VolumeGroupSnapshotSource{Selector: &metav1.LabelSelector{MatchLabels: p.Selector}},
 	}}
-	if err := create(g); err != nil {
+	if err := run.create(ctx, c, g); err != nil {
 		return fmt.Errorf("create v1 group snapshot: %w", err)
 	}
 	capture := capture{plan: p, uid: g.UID, driver: driver, sources: sources}
@@ -93,13 +78,13 @@ func Restore(ctx context.Context, c client.Client, p Plan) (err error) {
 	targets := map[string]types.UID{}
 	for _, v := range p.Volumes {
 		m := members[v.Source]
-		claim := &core.PersistentVolumeClaim{ObjectMeta: meta(v.Target), Spec: core.PersistentVolumeClaimSpec{
+		claim := &core.PersistentVolumeClaim{ObjectMeta: run.metadata(v.Target), Spec: core.PersistentVolumeClaimSpec{
 			AccessModes:      []core.PersistentVolumeAccessMode{core.ReadWriteOnce},
 			StorageClassName: &p.StorageClass,
 			Resources:        core.VolumeResourceRequirements{Requests: core.ResourceList{core.ResourceStorage: *resource.NewQuantity(m.bytes, resource.BinarySI)}},
 			DataSource:       &core.TypedLocalObjectReference{APIGroup: new(snap.GroupName), Kind: "VolumeSnapshot", Name: m.name},
 		}}
-		if err := create(claim); err != nil {
+		if err := run.create(ctx, c, claim); err != nil {
 			return fmt.Errorf("restore %s: %w", v.Target, err)
 		}
 		targets[v.Target] = claim.UID
@@ -120,6 +105,27 @@ func Restore(ctx context.Context, c client.Client, p Plan) (err error) {
 	return nil
 }
 
+type restoreRun struct {
+	id, namespace string
+	attempted     []client.Object
+}
+
+func (r *restoreRun) metadata(name string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{Name: name, Namespace: r.namespace, Labels: map[string]string{runLabel: r.id}}
+}
+
+func (r *restoreRun) create(ctx context.Context, c client.Client, o client.Object) error {
+	// An interrupted Create may have reached the API server.
+	r.attempted = append(r.attempted, o)
+	if err := c.Create(ctx, o); err != nil {
+		return err
+	}
+	if o.GetUID() == "" || o.GetLabels()[runLabel] != r.id {
+		return fmt.Errorf("missing identity for %s", o.GetName())
+	}
+	return nil
+}
+
 func (p Plan) validate() error {
 	if len(validation.IsDNS1123Label(p.Namespace)) > 0 || len(validation.IsDNS1123Subdomain(p.Name)) > 0 || len(p.Selector) == 0 || len(p.Volumes) < 2 {
 		return errors.New("expected a namespace, group name, nonempty selector and at least two volumes")
@@ -130,6 +136,10 @@ func (p Plan) validate() error {
 	if _, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: p.Selector}); err != nil {
 		return err
 	}
+	return p.validateVolumes()
+}
+
+func (p Plan) validateVolumes() error {
 	seen := map[string]bool{}
 	uids := map[types.UID]bool{}
 	for _, v := range p.Volumes {
@@ -160,8 +170,8 @@ func (p Plan) preflight(ctx context.Context, c client.Reader) (string, error) {
 		return "", err
 	}
 	if gc.Driver == "" || gc.Driver != sc.Provisioner || gc.DeletionTimestamp != nil || sc.DeletionTimestamp != nil ||
-		gc.DeletionPolicy != snap.VolumeSnapshotContentDelete || sc.ReclaimPolicy == nil || *sc.ReclaimPolicy != core.PersistentVolumeReclaimDelete ||
-		sc.VolumeBindingMode == nil || *sc.VolumeBindingMode != storage.VolumeBindingImmediate {
+		gc.DeletionPolicy != snap.VolumeSnapshotContentDelete || value(sc.ReclaimPolicy) != core.PersistentVolumeReclaimDelete ||
+		value(sc.VolumeBindingMode) != storage.VolumeBindingImmediate {
 		return "", errors.New("group restore requires one driver, Delete policies and immediate binding")
 	}
 	return gc.Driver, nil
@@ -177,19 +187,8 @@ func (p Plan) bound(ctx context.Context, c client.Reader, driver string, members
 		if err := c.Get(ctx, client.ObjectKey{Name: v.Target, Namespace: p.Namespace}, &claim); err != nil {
 			return false, err
 		}
-		ref := claim.Spec.DataSource
-		size := claim.Spec.Resources.Requests.Storage()
-		if size == nil || size.Value() < members[v.Source].bytes || value(claim.Spec.VolumeMode) == core.PersistentVolumeBlock {
-			return false, fmt.Errorf("invalid restore size or mode for %s", v.Target)
-		}
-		if source := claim.Spec.DataSourceRef; source != nil && (source.Namespace != nil || value(source.APIGroup) != snap.GroupName ||
-			source.Kind != "VolumeSnapshot" || source.Name != members[v.Source].name) {
-			return false, fmt.Errorf("conflicting restore reference for %s", v.Target)
-		}
-		if claim.UID != targets[v.Target] || claim.DeletionTimestamp != nil || claim.Status.Phase == core.ClaimLost ||
-			value(claim.Spec.StorageClassName) != p.StorageClass || ref == nil || value(ref.APIGroup) != snap.GroupName ||
-			ref.Kind != "VolumeSnapshot" || ref.Name != members[v.Source].name {
-			return false, fmt.Errorf("invalid restore binding for %s", v.Target)
+		if err := members[v.Source].validateTarget(&claim, targets[v.Target], p.StorageClass); err != nil {
+			return false, err
 		}
 		if claim.Status.Phase != core.ClaimBound {
 			return false, nil
@@ -205,6 +204,30 @@ func (p Plan) bound(ctx context.Context, c client.Reader, driver string, members
 		handles[handle] = true
 	}
 	return true, nil
+}
+
+func (m member) validateTarget(claim *core.PersistentVolumeClaim, uid types.UID, storageClass string) error {
+	size := claim.Spec.Resources.Requests.Storage()
+	if size == nil || size.Value() < m.bytes || value(claim.Spec.VolumeMode) == core.PersistentVolumeBlock {
+		return fmt.Errorf("invalid restore size or mode for %s", claim.Name)
+	}
+	if !m.allowsDataSourceRef(claim.Spec.DataSourceRef) {
+		return fmt.Errorf("conflicting restore reference for %s", claim.Name)
+	}
+	ref := claim.Spec.DataSource
+	if claim.UID != uid || claim.DeletionTimestamp != nil || claim.Status.Phase == core.ClaimLost ||
+		value(claim.Spec.StorageClassName) != storageClass || ref == nil || !m.matchesSnapshot(ref.APIGroup, ref.Kind, ref.Name) {
+		return fmt.Errorf("invalid restore binding for %s", claim.Name)
+	}
+	return nil
+}
+
+func (m member) allowsDataSourceRef(source *core.TypedObjectReference) bool {
+	return source == nil || (source.Namespace == nil && m.matchesSnapshot(source.APIGroup, source.Kind, source.Name))
+}
+
+func (m member) matchesSnapshot(apiGroup *string, kind, name string) bool {
+	return value(apiGroup) == snap.GroupName && kind == "VolumeSnapshot" && name == m.name
 }
 
 func rollback(ctx context.Context, c client.Client, objects []client.Object, run string) error {

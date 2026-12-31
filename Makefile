@@ -57,9 +57,15 @@ pressure:
 workloads:
 	@bash tools/lab.sh workloads
 
-.PHONY: m3 test-helm
+.PHONY: m3 endurance zfscheck test-helm
 m3:
 	@bash tools/lab.sh m3
+
+endurance:
+	@bash tools/lab.sh endurance
+
+zfscheck:
+	@bash tools/lab.sh zfscheck
 
 test-helm:
 	helm lint --strict --kube-version 1.36.0 --set team=alpha -n graft-alpha-system charts/graft

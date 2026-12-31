@@ -38,14 +38,7 @@ func (b *build) snapshotBarrier(ctx context.Context) (client.ObjectKey, error) {
 	}
 	b.baseUID = string(base.UID)
 	if record := base.Annotations[snapshotBarrierKey]; record != "" {
-		ns, name, _ := strings.Cut(record, "/")
-		uid, ok := strings.CutPrefix(name, "snapshot-")
-		if ns == "" || ns != b.ZFSNamespace || !ok || uid == "" || strings.Contains(uid, "/") ||
-			(b.snapshotUID != "" && uid != b.snapshotUID) {
-			return none, fmt.Errorf("inconsistent ZFS recovery record for %s", source)
-		}
-		b.snapshotUID = uid
-		return client.ObjectKey{Namespace: ns, Name: name}, nil
+		return b.recoverBarrier(source, record)
 	}
 	if b.ZFSNamespace == "" {
 		return none, nil
@@ -59,24 +52,40 @@ func (b *build) snapshotBarrier(ctx context.Context) (client.ObjectKey, error) {
 		return none, fmt.Errorf("unexpected snapshot for source %s", source)
 	}
 	b.snapshotUID = string(snap.UID)
+	return b.recordBarrier(ctx, &base, snap.Status)
+}
+
+func (b *build) recoverBarrier(source client.ObjectKey, record string) (client.ObjectKey, error) {
+	ns, name, _ := strings.Cut(record, "/")
+	uid, ok := strings.CutPrefix(name, "snapshot-")
+	if ns == "" || ns != b.ZFSNamespace || !ok || uid == "" || strings.Contains(uid, "/") ||
+		(b.snapshotUID != "" && uid != b.snapshotUID) {
+		return client.ObjectKey{}, fmt.Errorf("inconsistent ZFS recovery record for %s", source)
+	}
+	b.snapshotUID = uid
+	return client.ObjectKey{Namespace: ns, Name: name}, nil
+}
+
+func (b build) recordBarrier(ctx context.Context, base *core.PersistentVolumeClaim, status *snapshot.VolumeSnapshotStatus) (client.ObjectKey, error) {
+	var none client.ObjectKey
 	key := client.ObjectKey{Namespace: b.ZFSNamespace, Name: "snapshot-" + b.snapshotUID}
 	driver, err := b.zfsSnapshot(ctx, key)
 	if err != nil {
-		ready := snap.Status != nil && snap.Status.ReadyToUse != nil && *snap.Status.ReadyToUse
+		ready := status != nil && status.ReadyToUse != nil && *status.ReadyToUse
 		if apierrors.IsNotFound(err) && !ready {
 			return none, nil
 		}
 		return none, fmt.Errorf("check ZFS snapshot %s: %w", key, err)
 	}
 	if base.Spec.VolumeName == "" || driver.GetLabels()["openebs.io/persistent-volume"] != base.Spec.VolumeName {
-		return none, fmt.Errorf("ZFS snapshot %s does not match source %s", key, source)
+		return none, fmt.Errorf("ZFS snapshot %s does not match source %s", key, client.ObjectKeyFromObject(base))
 	}
 	patch := client.MergeFromWithOptions(base.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if base.Annotations == nil {
 		base.Annotations = make(map[string]string)
 	}
 	base.Annotations[snapshotBarrierKey] = key.String()
-	if err := b.Patch(ctx, &base, patch); err != nil {
+	if err := b.Patch(ctx, base, patch); err != nil {
 		return none, fmt.Errorf("record ZFS snapshot %s: %w", key, err)
 	}
 	return key, nil

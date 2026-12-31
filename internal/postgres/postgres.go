@@ -10,11 +10,24 @@ import (
 	"encoding/pem"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const Image = "docker.io/library/postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
+//go:embed image.txt
+var pinnedImage string
+
+var Image = strings.TrimSpace(pinnedImage)
+
+const (
+	DataMount           = "/var/lib/postgresql"
+	DataDirectory       = DataMount + "/18/docker"
+	UserID        int64 = 999
+	Port                = 5432
+	Username            = "graft"
+	Database            = "postgres"
+)
 
 //go:embed start.sh
 var StartScript string
@@ -75,10 +88,10 @@ func NewCredentials(host string) (map[string][]byte, error) {
 	}
 
 	return map[string][]byte{
-		"username": []byte("graft"),
+		"username": []byte(Username),
 		"password": []byte(rand.Text()),
-		"database": []byte("postgres"),
-		"port":     []byte("5432"),
+		"database": []byte(Database),
+		"port":     []byte(strconv.Itoa(Port)),
 		"host":     []byte(host),
 		"ca.crt":   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER}),
 		"tls.crt":  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverDER}),

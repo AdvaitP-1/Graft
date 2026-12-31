@@ -4,16 +4,21 @@ import datetime
 import json
 import os
 import socket
-import statistics
 import subprocess
 import sys
 import time
+from array import array
+from collections import defaultdict
 from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+from connectivity import writer_timings
 
 PREVIEW = "graft-preview"
 RUNTIME = "graft-db"
 SLOTS = 10
-CLIENT = Path(__file__).with_name("client.sh").read_text()
+CLIENT = (TOOLS / "connectivity/read.sh").read_text() + Path(__file__).with_name("client.sh").read_text()
 
 
 def command(*args, stdin=None, timeout=60):
@@ -84,12 +89,12 @@ def ready_branches(branches):
     return ready
 
 
-def measurements(ready, pods):
+def measurements(submitted, ready, launched, pods):
     samples = {}
     seen = set()
     for pod in pods:
         uid = pod["metadata"]["labels"]["graft.dev/client"]
-        if uid not in ready or uid in seen:
+        if uid not in ready or uid not in launched or uid in seen:
             raise ValueError("unexpected migration client")
         seen.add(uid)
         status = pod.get("status", {})
@@ -101,13 +106,25 @@ def measurements(ready, pods):
         if phase == "Failed":
             stage = message if message in ("migration", "connection", "integrity") else "startup"
             raise RuntimeError(f"admitted branch {uid} failed during {stage}")
-        query, commit = map(int, message.split())
+        first, sent, received, query, commit, attempt = map(int, message.split())
         start, available = ready[uid]
-        if not start <= available <= query <= commit:
+        launch = launched[uid]
+        if not start <= available <= launch <= first <= sent <= received <= query <= commit:
             raise ValueError("inconsistent branch timestamps")
+        if not 0 < submitted < start + 1000 or submitted > launch:
+            raise ValueError("inconsistent submission timestamp")
+        if not 1 <= attempt <= 5 or (attempt == 1) != (first == sent):
+            raise ValueError("inconsistent retry count")
         samples[uid] = {
             "ready_ms": available - start,
+            "ready_to_launch_ms": launch - available,
+            "client_startup_ms": first - launch,
+            "retries": attempt - 1,
+            "retry_ms": sent - first,
+            "connect_ms": received - sent,
+            "query_return_ms": query - received,
             "query_ms": query - start,
+            "submitted_query_ms": query - submitted,
             "commit_ms": commit - start,
             "migration_ms": commit - query,
         }
@@ -138,22 +155,44 @@ def verify_storage(claims, storage, ready):
         raise ValueError("expected a distinct ZFS clone for every claim")
 
 
-def exercise(gib, seed):
-    launched = set()
+def provisioning(ready, claims, volumes):
+    by_name = {volume["metadata"]["name"]: volume for volume in volumes}
+    for claim in claims:
+        meta = claim["metadata"]
+        uid = meta["labels"]["graft.dev/branch-uid"]
+        volume = by_name.get(claim["spec"]["volumeName"])
+        if (not volume or volume["spec"]["claimRef"]["uid"] != meta["uid"]
+                or volume["status"]["phase"] != "Bound"):
+            raise ValueError("expected a bound volume for each claim")
+        start, available = ready[uid]
+        requested = timestamp(meta["creationTimestamp"])
+        bound = timestamp(volume["status"]["lastPhaseTransitionTime"])
+        if not start <= requested <= bound <= available:
+            raise ValueError("inconsistent provisioning timestamps")
+        yield uid, {
+            "claim_ms": requested - start,
+            "binding_ms": bound - requested,
+            "bound_to_ready_ms": available - bound,
+        }
+
+
+def exercise(gib, seed, submitted):
+    launched = {}
     peak = 0
     deadline = time.monotonic() + 180
     while True:
         ready = ready_branches(items(PREVIEW, "databasebranches"))
-        if not launched.issubset(ready):
+        if launched.keys() - ready.keys():
             raise RuntimeError("branch lost readiness during workload")
         pending = ready.keys() - launched
         if pending:
             pods = [client_pod(uid, gib) for uid in pending]
             manifest = {"apiVersion": "v1", "kind": "List", "items": pods}
+            launched.update(dict.fromkeys(pending, time.time_ns() // 1_000_000))
             kubectl(PREVIEW, "create", "-f", "-", stdin=json.dumps(manifest))
-            launched.update(pending)
 
-        samples = measurements(ready, items(PREVIEW, "pods", "-l", "graft.dev/client"))
+        clients = items(PREVIEW, "pods", "-l", "graft.dev/client")
+        samples = measurements(submitted, ready, launched, clients)
         if len(samples) == SLOTS:
             command("zpool", "sync", "graft")
         storage = allocations(seed)
@@ -161,6 +200,10 @@ def exercise(gib, seed):
         if len(samples) == SLOTS:
             claims = items(RUNTIME, "pvc", "-l", "graft.dev/branch-uid")
             verify_storage(claims, storage, ready)
+            for uid, stages in provisioning(ready, claims, items(RUNTIME, "pv")):
+                samples[uid].update(stages)
+            for uid, stages in writer_timings(RUNTIME, PREVIEW, samples).items():
+                samples[uid].update(stages)
             return samples, peak
         if time.monotonic() >= deadline:
             raise TimeoutError(f"{len(ready)} ready, {len(samples)} finished out of {SLOTS} admitted")
@@ -190,7 +233,8 @@ def distribution(values):
     n = len(ordered)
     result = {"count": n, "max": ordered[-1]}
     if n >= 100:
-        result["median"] = statistics.median(ordered)
+        middle = n // 2
+        result["median"] = ordered[middle] if n % 2 else (ordered[middle - 1] + ordered[middle]) / 2
         result["p95"] = ordered[(95 * n - 1) // 100]
     return result
 
@@ -200,27 +244,35 @@ def run(gib, rounds):
         raise ValueError("expected 1, 10 or 50 GiB and 1 to 5000 rounds")
     seed = "graft/" + kubectl(RUNTIME, "get", "pvc/seed", "-o", "jsonpath={.spec.volumeName}")
     wait_quota(0)
-    observations = {}
+    identities = set()
+    metrics = defaultdict(lambda: array("q"))
     cleanups = []
     peaks = []
     for number in range(1, rounds + 1):
         print(f"Workload round {number} of {rounds}", flush=True)
-        print(command("./scale", timeout=75), flush=True)
+        report = command("./scale", timeout=75)
+        print(report, flush=True)
+        submitted = json.loads(report.splitlines()[-1])["submitted_ms"]
         wait_quota(SLOTS)
-        samples, peak = exercise(gib, seed)
-        if samples.keys() & observations.keys():
+        samples, peak = exercise(gib, seed, submitted)
+        if not identities.isdisjoint(samples):
             raise ValueError("branch identity reused")
         elapsed = cleanup(seed)
         print(json.dumps({"round": number, "samples": samples, "cleanup_ms": elapsed,
                           "sampled_peak_bytes": peak}), flush=True)
-        observations.update(samples)
+        identities.update(samples)
+        for sample in samples.values():
+            for key, value in sample.items():
+                column = metrics[key]
+                if value is not None:
+                    column.append(value)
         cleanups.append(elapsed)
         peaks.append(peak)
-    summary = {"payload_gib": gib, "rounds": rounds, "admitted": len(observations),
+    summary = {"payload_gib": gib, "rounds": rounds, "admitted": len(identities),
                "quota_denials": rounds * (100 - SLOTS), "cleanup_ms": distribution(cleanups),
                "sampled_peak_bytes": distribution(peaks)}
-    for key in ("ready_ms", "query_ms", "commit_ms", "migration_ms"):
-        summary[key] = distribution(s[key] for s in observations.values())
+    for key, values in metrics.items():
+        summary[key] = distribution(values) if values else None
     print(json.dumps({"workload": summary}))
 
 

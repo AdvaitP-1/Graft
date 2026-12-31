@@ -41,27 +41,31 @@ func (r Runner) Revoke(ctx context.Context, uid string) error {
 		return errors.New("revoked generation missing snapshot reference")
 	}
 	return wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
-		pending := false
-		var failures []error
-		err := publication.WalkPins(ctx, r.Client, r.PreviewNamespace, func(b *graft.DatabaseBranch) {
-			if b.Status.SnapshotUID != uid {
-				return
-			}
-			if !b.Status.Managed || b.Spec.TemplateRef != t.Name || b.Status.TemplateUID != string(t.UID) ||
-				b.Status.SnapshotRef != ref || b.UID == "" {
-				failures = append(failures, fmt.Errorf("inconsistent pin for branch %s", b.Name))
-				return
-			}
-			for _, obj := range []client.Object{&core.Service{}, &core.Pod{}} {
-				waiting, err := r.disconnect(ctx, b.UID, obj)
-				pending = pending || waiting
-				if err != nil {
-					failures = append(failures, err)
-				}
-			}
-		})
-		return !pending, errors.Join(append(failures, err)...)
+		return r.disconnectPins(ctx, t, uid, ref)
 	})
+}
+
+func (r Runner) disconnectPins(ctx context.Context, t *graft.DatabaseTemplate, uid, ref string) (bool, error) {
+	pending := false
+	var failures []error
+	err := publication.WalkPins(ctx, r.Client, r.PreviewNamespace, func(b *graft.DatabaseBranch) {
+		if b.Status.SnapshotUID != uid {
+			return
+		}
+		if !b.Status.Managed || b.Spec.TemplateRef != t.Name || b.Status.TemplateUID != string(t.UID) ||
+			b.Status.SnapshotRef != ref || b.UID == "" {
+			failures = append(failures, fmt.Errorf("inconsistent pin for branch %s", b.Name))
+			return
+		}
+		for _, obj := range []client.Object{&core.Service{}, &core.Pod{}} {
+			waiting, err := r.disconnect(ctx, b.UID, obj)
+			pending = pending || waiting
+			if err != nil {
+				failures = append(failures, err)
+			}
+		}
+	})
+	return !pending, errors.Join(append(failures, err)...)
 }
 
 func (r Runner) disconnect(ctx context.Context, owner types.UID, obj client.Object) (bool, error) {

@@ -75,7 +75,7 @@ rules:
     resources: [databasetemplates]
     verbs: [get, list, watch]
   - apiGroups: [""]
-    resources: [pods]
+    resources: [persistentvolumeclaims, pods]
     verbs: [list, watch]
   - apiGroups: [snapshot.storage.k8s.io]
     resources: [volumesnapshots]

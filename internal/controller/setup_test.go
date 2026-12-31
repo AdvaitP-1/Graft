@@ -21,7 +21,7 @@ func TestWatchesAreScopedToTheInstallation(t *testing.T) {
 	if _, ok := opts.DefaultNamespaces["requests"]; !ok || len(opts.DefaultNamespaces) != 1 || !opts.ReaderFailOnMissingInformer {
 		t.Fatal("expected a single preview namespace and explicit informer registration")
 	}
-	if len(opts.ByObject) != 3 {
+	if len(opts.ByObject) != 4 {
 		t.Fatal("unexpected watch overrides")
 	}
 	for obj, scope := range opts.ByObject {
@@ -33,9 +33,9 @@ func TestWatchesAreScopedToTheInstallation(t *testing.T) {
 			t.Errorf("%T has unscoped watches", obj)
 		}
 		switch obj.(type) {
-		case *corev1.Pod:
+		case *corev1.Pod, *corev1.PersistentVolumeClaim:
 			if scope.Label == nil || scope.Label.Matches(labels.Set{}) || !scope.Label.Matches(labels.Set{ownerLabel: "uid"}) {
-				t.Fatal("writer watch must require the branch label")
+				t.Errorf("%T watch must require the branch label", obj)
 			}
 		case *rbacv1.RoleBinding:
 			if scope.Field == nil || !scope.Field.Matches(fields.Set{"metadata.name": cleanupBinding}) || scope.Field.Matches(fields.Set{"metadata.name": "other"}) {
@@ -65,7 +65,8 @@ func TestIndexedEventsOnlyEnqueueAffectedBranches(t *testing.T) {
 	enqueue := branchRequests(reader, branch.Namespace, "runtime")
 	template, _ := approvedSource()
 	writer := databasePod(branch, "runtime")
-	for _, obj := range []client.Object{template, writer} {
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metadata(branch, "runtime")}
+	for _, obj := range []client.Object{template, writer, claim} {
 		got := enqueue(t.Context(), obj)
 		if len(got) != 1 || got[0].NamespacedName != client.ObjectKeyFromObject(branch) {
 			t.Errorf("%T: unexpected requests %v", obj, got)
@@ -75,8 +76,15 @@ func TestIndexedEventsOnlyEnqueueAffectedBranches(t *testing.T) {
 			t.Errorf("foreign %T: %v", obj, got)
 		}
 	}
-	writer.Namespace, writer.Labels = "runtime", nil
-	if got := enqueue(t.Context(), writer); len(got) != 0 {
-		t.Errorf("unrelated pod triggered %v", got)
+	for _, obj := range []client.Object{writer, claim} {
+		obj.SetNamespace("runtime")
+		obj.SetLabels(nil)
+		if got := enqueue(t.Context(), obj); len(got) != 0 {
+			t.Errorf("unlabeled %T triggered %v", obj, got)
+		}
+		obj.SetLabels(map[string]string{ownerLabel: string(foreign.UID)})
+		if got := enqueue(t.Context(), obj); len(got) != 0 {
+			t.Errorf("%T in another preview triggered %v", obj, got)
+		}
 	}
 }

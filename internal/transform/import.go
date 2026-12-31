@@ -22,16 +22,7 @@ func Import(ctx context.Context, source, destination *pgx.Conn, rules, schema []
 		return errors.New("cannot open source snapshot")
 	}
 	defer read.Rollback(ctx)
-	if _, err := read.Exec(ctx, "SET LOCAL search_path = pg_catalog; SET LOCAL row_security = off"); err != nil {
-		return errors.New("cannot initialize source snapshot")
-	}
-	for _, t := range p.Tables {
-		name := pgx.Identifier{"public", t.Name}.Sanitize()
-		if _, err := read.Exec(ctx, "LOCK TABLE ONLY "+name+" IN ACCESS SHARE MODE"); err != nil {
-			return errors.New("cannot lock approved table")
-		}
-	}
-	original, err := p.inspect(ctx, read)
+	original, err := p.prepareSource(ctx, read)
 	if err != nil {
 		return err
 	}
@@ -41,21 +32,9 @@ func Import(ctx context.Context, source, destination *pgx.Conn, rules, schema []
 		return errors.New("cannot start destination transaction")
 	}
 	defer write.Rollback(ctx)
-	if _, err := (policy{}).inspect(ctx, write); err != nil {
-		return errors.New("destination must be empty")
-	}
-	if _, err := write.Exec(ctx, string(schema)); err != nil {
-		return errors.New("cannot create destination schema")
-	}
-	if _, err := write.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
-		return errors.New("cannot configure destination search path")
-	}
-	target, err := p.inspect(ctx, write)
+	target, err := p.prepareDestination(ctx, write, schema, original)
 	if err != nil {
-		return errors.New("destination does not match policy")
-	}
-	if !target.covers(original) {
-		return errors.New("destination missing required constraint or sequence")
+		return err
 	}
 
 	var key [32]byte
@@ -74,6 +53,43 @@ func Import(ctx context.Context, source, destination *pgx.Conn, rules, schema []
 	if err := read.Commit(ctx); err != nil {
 		return errors.New("source snapshot did not complete")
 	}
+	return finalizeDestination(ctx, write)
+}
+
+func (p policy) prepareSource(ctx context.Context, read pgx.Tx) (catalog, error) {
+	if _, err := read.Exec(ctx, "SET LOCAL search_path = pg_catalog; SET LOCAL row_security = off"); err != nil {
+		return catalog{}, errors.New("cannot initialize source snapshot")
+	}
+	for _, t := range p.Tables {
+		name := pgx.Identifier{"public", t.Name}.Sanitize()
+		if _, err := read.Exec(ctx, "LOCK TABLE ONLY "+name+" IN ACCESS SHARE MODE"); err != nil {
+			return catalog{}, errors.New("cannot lock approved table")
+		}
+	}
+	return p.inspect(ctx, read)
+}
+
+func (p policy) prepareDestination(ctx context.Context, write pgx.Tx, schema []byte, original catalog) (catalog, error) {
+	if _, err := (policy{}).inspect(ctx, write); err != nil {
+		return catalog{}, errors.New("destination must be empty")
+	}
+	if _, err := write.Exec(ctx, string(schema)); err != nil {
+		return catalog{}, errors.New("cannot create destination schema")
+	}
+	if _, err := write.Exec(ctx, "SET LOCAL search_path = pg_catalog"); err != nil {
+		return catalog{}, errors.New("cannot configure destination search path")
+	}
+	target, err := p.inspect(ctx, write)
+	if err != nil {
+		return catalog{}, errors.New("destination does not match policy")
+	}
+	if !target.covers(original) {
+		return catalog{}, errors.New("destination missing required constraint or sequence")
+	}
+	return target, nil
+}
+
+func finalizeDestination(ctx context.Context, write pgx.Tx) error {
 	if _, err := write.Exec(ctx, `
 		SET CONSTRAINTS ALL IMMEDIATE;
 		CREATE TABLE public.graft_marker (id integer PRIMARY KEY);

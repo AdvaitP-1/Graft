@@ -145,3 +145,28 @@ if [ "$1 $2" = "$FAIL" ]; then echo "injected failure" >&2; exit 1; fi
 		})
 	}
 }
+
+func TestCloneUsesExistingFixture(t *testing.T) {
+	for _, marker := range []string{"t", "f"} {
+		t.Run(marker, func(t *testing.T) {
+			checks := 0
+			guest := lab{db: postgres{
+				input: func(context.Context, string, ...string) (string, error) {
+					t.Fatal("seeding a clone masks missing data")
+					return "", nil
+				},
+				run: func(_ context.Context, args ...string) (string, error) {
+					checks++
+					if args[2] != "clone" || !strings.Contains(args[len(args)-1], "FROM preferences") {
+						t.Fatalf("expected a marker query on the clone, got %v", args)
+					}
+					return marker, nil
+				},
+			}}
+			err := guest.populate(t.Context(), "clone", source{base: "graft/cold-seed"})
+			if checks != 1 || (err == nil) != (marker == "t") {
+				t.Fatalf("marker %q, checks = %d, err = %v", marker, checks, err)
+			}
+		})
+	}
+}

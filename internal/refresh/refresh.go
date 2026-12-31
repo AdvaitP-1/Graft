@@ -54,7 +54,7 @@ func (r Runner) template(ctx context.Context) (*graft.DatabaseTemplate, error) {
 	return &t, nil
 }
 
-func (r Runner) Run(ctx context.Context) (err error) {
+func (r Runner) Run(ctx context.Context) error {
 	if r.Size.Sign() <= 0 || r.FreshFor <= 0 || r.SnapshotClass == "" || r.SourceSecret == "" || r.Policy == "" || r.ImportImage == "" {
 		return errors.New("missing refresh configuration")
 	}
@@ -68,8 +68,12 @@ func (r Runner) Run(ctx context.Context) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, buildLimit)
 	defer cancel()
 	b := build{Runner: r, template: t, name: "graft-gen-" + string(uuid.NewUUID())}
+	return b.run(ctx)
+}
+
+func (b *build) run(ctx context.Context) (err error) {
 	base := b.claim(nil)
-	if err = r.Create(ctx, base); err != nil {
+	if err = b.Create(ctx, base); err != nil {
 		return fmt.Errorf("allocate clean volume: %w", err)
 	}
 	b.baseUID = string(base.UID)
@@ -89,23 +93,27 @@ func (r Runner) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
-	restored := b.claim(snap)
-	if err = r.Create(ctx, restored); err != nil {
-		return fmt.Errorf("restore: %w", err)
-	}
-	b.restoreUID = string(restored.UID)
-	if err = b.runPod(ctx, true); err != nil {
-		return fmt.Errorf("verify: %w", err)
-	}
-	if err = b.remove(ctx, &core.PersistentVolumeClaim{}, true, b.restoreUID); err != nil {
+	if err = b.verify(ctx, snap); err != nil {
 		return err
 	}
-	err = publication.Publish(ctx, r.Client, t, snap, time.Now().Add(r.FreshFor))
+	err = publication.Publish(ctx, b.Client, b.template, snap, time.Now().Add(b.FreshFor))
 	if apierrors.IsConflict(err) {
 		return fmt.Errorf("template publication conflict: %w", err)
 	}
-	uncertain = err != nil
+	uncertain = errors.Is(err, publication.ErrUncertain)
 	return err
+}
+
+func (b *build) verify(ctx context.Context, snap *snapshot.VolumeSnapshot) error {
+	restored := b.claim(snap)
+	if err := b.Create(ctx, restored); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	b.restoreUID = string(restored.UID)
+	if err := b.runPod(ctx, true); err != nil {
+		return fmt.Errorf("verify: %w", err)
+	}
+	return b.remove(ctx, &core.PersistentVolumeClaim{}, true, b.restoreUID)
 }
 
 func (b *build) runPod(ctx context.Context, check bool) error {
@@ -152,21 +160,27 @@ func (b *build) capture(ctx context.Context) (*snapshot.VolumeSnapshot, error) {
 		if current.UID != snap.UID || !current.DeletionTimestamp.IsZero() {
 			return false, errors.New("snapshot changed during refresh")
 		}
-		s := current.Status
-		if s == nil {
-			return false, nil
-		}
-		if s.Error != nil {
-			return false, errors.New("snapshot controller reported failure")
-		}
-		if s.ReadyToUse == nil || !*s.ReadyToUse {
-			return false, nil
-		}
-		if s.RestoreSize == nil || s.RestoreSize.Sign() <= 0 || s.BoundVolumeSnapshotContentName == nil || *s.BoundVolumeSnapshotContentName == "" {
-			return false, errors.New("snapshot missing size or content binding")
+		if ok, err := snapshotReady(current.Status); !ok {
+			return false, err
 		}
 		ready = current
 		return true, nil
 	})
 	return &ready, err
+}
+
+func snapshotReady(s *snapshot.VolumeSnapshotStatus) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	if s.Error != nil {
+		return false, errors.New("snapshot controller reported failure")
+	}
+	if s.ReadyToUse == nil || !*s.ReadyToUse {
+		return false, nil
+	}
+	if s.RestoreSize == nil || s.RestoreSize.Sign() <= 0 || s.BoundVolumeSnapshotContentName == nil || *s.BoundVolumeSnapshotContentName == "" {
+		return false, errors.New("snapshot missing size or content binding")
+	}
+	return true, nil
 }

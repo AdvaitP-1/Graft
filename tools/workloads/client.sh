@@ -9,19 +9,14 @@ export PGSSLMODE=verify-full PGSSLROOTCERT=/db/ca.crt PGREQUIREAUTH=scram-sha-25
 export PGOPTIONS='-c statement_timeout=60s'
 
 query() {
-    psql -XqAtw -v ON_ERROR_STOP=1 -v branch="$BRANCH_UID" "$@"
+    psql -XqAtw -v ON_ERROR_STOP=1 -v branch="$BRANCH_UID"
 }
 
 echo connection > /dev/termination-log
-for attempt in 1 2 3 4 5; do
-    if length=$(query -c "SELECT length(body) FROM public.payload WHERE id = $PAYLOAD_END"); then
-        test "$length" = 1024
-        break
-    fi
-    if [ "$attempt" = 5 ]; then exit 1; fi
-    sleep 1
-done
-authenticated=$(date +%s%3N)
+read_when_ready "SELECT length(body), floor(extract(epoch FROM statement_timestamp()) * 1000)
+                 FROM public.payload WHERE id = $PAYLOAD_END"
+test "${result%|*}" = 1024
+received=${result#*|}
 
 echo migration > /dev/termination-log
 query <<'SQL'
@@ -43,4 +38,4 @@ FROM billing;
 SQL
 )
 test "$verified" = t
-echo "$authenticated $committed" > /dev/termination-log
+echo "$first $sent $received $authenticated $committed $attempt" > /dev/termination-log

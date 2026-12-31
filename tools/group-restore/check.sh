@@ -28,6 +28,8 @@ spec:
 YAML
 }
 
+PG_IMAGE=$(<internal/postgres/image.txt)
+
 postgres() {
     lab create -f - <<YAML
 apiVersion: v1
@@ -41,7 +43,7 @@ spec:
   securityContext: {runAsUser: 999, runAsGroup: 999, fsGroup: 999}
   containers:
     - name: postgres
-      image: docker.io/library/postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+      image: $PG_IMAGE
       command: [/bin/bash, -ec]
       args:
         - |

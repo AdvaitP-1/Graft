@@ -5,7 +5,7 @@ export PGHOST=/tmp PGDATA=/data/db LC_ALL=C
 if [[ $1 == source ]]; then
     initdb --waldir=/wal/log --auth-local=trust --auth-host=reject --data-checksums
 elif [[ $1 == restored ]]; then
-    pg_controldata | grep -Eq '^Database cluster state: +in production$'
+    pg_controldata | grep -E '^Database cluster state: +in production$' >/dev/null
     # A running source leaves its PID in the private copy.
     rm "$PGDATA/postmaster.pid"
 else

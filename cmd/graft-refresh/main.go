@@ -69,15 +69,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s, err := scheme.New()
-	if err != nil {
-		return err
-	}
-	cfg, err := ctrl.GetConfig()
-	if err != nil {
-		return err
-	}
-	r.Client, err = client.New(cfg, client.Options{Scheme: s})
+	r.Client, err = newClient()
 	if err != nil {
 		return err
 	}
@@ -93,4 +85,16 @@ func run(ctx context.Context) error {
 	default:
 		return errors.New("unknown action")
 	}
+}
+
+func newClient() (client.Client, error) {
+	s, err := scheme.New()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, err
+	}
+	return client.New(cfg, client.Options{Scheme: s})
 }

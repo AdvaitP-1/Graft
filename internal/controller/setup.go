@@ -22,7 +22,7 @@ const (
 )
 
 func WatchOptions(preview, runtime string) (cache.Options, error) {
-	writers, err := labels.Parse(ownerLabel)
+	owned, err := labels.Parse(ownerLabel)
 	if err != nil {
 		return cache.Options{}, err
 	}
@@ -30,9 +30,10 @@ func WatchOptions(preview, runtime string) (cache.Options, error) {
 		ReaderFailOnMissingInformer: true,
 		DefaultNamespaces:           map[string]cache.Config{preview: {}},
 		ByObject: map[client.Object]cache.ByObject{
-			&rbacv1.RoleBinding{}:     {Namespaces: map[string]cache.Config{preview: {}}, Field: fields.OneTermEqualSelector("metadata.name", cleanupBinding)},
-			&graft.DatabaseTemplate{}: {Namespaces: map[string]cache.Config{runtime: {}}},
-			&corev1.Pod{}:             {Namespaces: map[string]cache.Config{runtime: {}}, Label: writers},
+			&rbacv1.RoleBinding{}:           {Namespaces: map[string]cache.Config{preview: {}}, Field: fields.OneTermEqualSelector("metadata.name", cleanupBinding)},
+			&graft.DatabaseTemplate{}:       {Namespaces: map[string]cache.Config{runtime: {}}},
+			&corev1.Pod{}:                   {Namespaces: map[string]cache.Config{runtime: {}}, Label: owned},
+			&corev1.PersistentVolumeClaim{}: {Namespaces: map[string]cache.Config{runtime: {}}, Label: owned},
 		},
 	}, nil
 }
@@ -55,6 +56,7 @@ func (r *Reconciler) Setup(ctx context.Context, mgr ctrl.Manager, preview string
 		For(&graft.DatabaseBranch{}).
 		Watches(&graft.DatabaseTemplate{}, enqueue).
 		Watches(&corev1.Pod{}, enqueue).
+		Watches(&corev1.PersistentVolumeClaim{}, enqueue).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 4, ReconciliationTimeout: 15 * time.Second}).
 		Complete(r)
 }
@@ -76,7 +78,7 @@ func branchRequests(reader client.Reader, preview, runtime string) handler.MapFu
 		switch obj.(type) {
 		case *graft.DatabaseTemplate:
 			index, value = templateIndex, obj.GetName()
-		case *corev1.Pod:
+		case *corev1.Pod, *corev1.PersistentVolumeClaim:
 			index, value = uidIndex, obj.GetLabels()[ownerLabel]
 		}
 		if value == "" {

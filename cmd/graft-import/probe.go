@@ -13,19 +13,8 @@ import (
 // Exercise the same boot and authenticated readiness path as a real branch.
 // The restored check volume and in-memory identity are discarded together.
 func probe(ctx context.Context) error {
-	data, err := postgres.NewCredentials("probe.graft-db.svc")
-	if err != nil {
+	if err := prepareProbe(); err != nil {
 		return err
-	}
-	for _, dir := range []string{"/run/graft/work", "/run/graft/credentials"} {
-		if err := os.Mkdir(dir, 0700); err != nil {
-			return err
-		}
-	}
-	for key, value := range data {
-		if err := os.WriteFile("/run/graft/credentials/"+key, value, 0600); err != nil {
-			return err
-		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -57,4 +46,22 @@ func probe(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+func prepareProbe() error {
+	data, err := postgres.NewCredentials("probe.graft-db.svc")
+	if err != nil {
+		return err
+	}
+	for _, dir := range []string{"/run/graft/work", "/run/graft/credentials"} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			return err
+		}
+	}
+	for key, value := range data {
+		if err := os.WriteFile("/run/graft/credentials/"+key, value, 0600); err != nil {
+			return err
+		}
+	}
+	return nil
 }

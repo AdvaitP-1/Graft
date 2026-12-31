@@ -8,6 +8,7 @@ import (
 	"time"
 
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
+	"github.com/AdvaitP-1/Graft/internal/inventory"
 	"github.com/AdvaitP-1/Graft/internal/publication"
 	snapshot "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	core "k8s.io/api/core/v1"
@@ -40,6 +41,10 @@ func (b build) remove(ctx context.Context, obj client.Object, check bool, expect
 			return false, nil
 		}
 		err := b.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &version})
+		if apierrors.IsConflict(err) {
+			// Recheck ownership at the new version without changing the pinned UID.
+			return false, nil
+		}
 		return false, client.IgnoreNotFound(err)
 	})
 }
@@ -107,12 +112,6 @@ func (r Runner) Collect(ctx context.Context) error {
 
 // The first PVC is the recovery record for builds interrupted before publication.
 func (r Runner) sweep(ctx context.Context, t *graft.DatabaseTemplate) error {
-	var claims core.PersistentVolumeClaimList
-	if err := r.List(ctx, &claims, client.InNamespace(t.Namespace), client.MatchingLabels{
-		templateLabel: string(t.UID), stageLabel: "build",
-	}); err != nil {
-		return err
-	}
 	known := map[string]bool{}
 	if head := t.Status.Active; head != nil {
 		known[head.SnapshotRef] = true
@@ -120,21 +119,23 @@ func (r Runner) sweep(ctx context.Context, t *graft.DatabaseTemplate) error {
 	for _, g := range t.Status.Previous {
 		known[g.SnapshotRef] = true
 	}
-	for _, pvc := range claims.Items {
-		if !strings.HasPrefix(pvc.Name, "graft-gen-") || known[pvc.Name] || pvc.CreationTimestamp.IsZero() || time.Since(pvc.CreationTimestamp.Time) < 2*buildLimit {
-			continue
+	return inventory.Walk(ctx, r.Client, func(claims *core.PersistentVolumeClaimList) error {
+		for _, pvc := range claims.Items {
+			if !strings.HasPrefix(pvc.Name, "graft-gen-") || known[pvc.Name] || pvc.CreationTimestamp.IsZero() || time.Since(pvc.CreationTimestamp.Time) < 2*buildLimit {
+				continue
+			}
+			current, err := r.template(ctx)
+			if err != nil {
+				return err
+			}
+			if current.UID != t.UID || current.ResourceVersion != t.ResourceVersion {
+				return errors.New("template changed during orphan sweep")
+			}
+			b := build{Runner: r, template: t, name: pvc.Name, baseUID: string(pvc.UID)}
+			if err := b.destroy(ctx); err != nil {
+				return err
+			}
 		}
-		current, err := r.template(ctx)
-		if err != nil {
-			return err
-		}
-		if current.UID != t.UID || current.ResourceVersion != t.ResourceVersion {
-			return errors.New("template changed during orphan sweep")
-		}
-		b := build{Runner: r, template: t, name: pvc.Name, baseUID: string(pvc.UID)}
-		if err := b.destroy(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	}, client.InNamespace(t.Namespace), client.MatchingLabels{templateLabel: string(t.UID), stageLabel: "build"})
 }

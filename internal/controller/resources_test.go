@@ -99,7 +99,7 @@ func resourceKind(obj client.Object) string {
 	return ""
 }
 
-func markReady(t *testing.T, c client.Client, key client.ObjectKey) {
+func markReady(t testing.TB, c client.Client, key client.ObjectKey) {
 	t.Helper()
 	var pod corev1.Pod
 	if err := c.Get(t.Context(), key, &pod); err != nil {

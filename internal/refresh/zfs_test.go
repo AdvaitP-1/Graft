@@ -168,3 +168,30 @@ func TestZFSBarrierRejectsUnsafeCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestZFSBarrierRejectsInvalidRecoveryIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, uid, record string }{
+		{"replaced", "candidate", "openebs/snapshot-replacement"},
+		{"missing UID", "", "openebs/snapshot-"},
+		{"nested path", "", "openebs/snapshot-candidate/other"},
+		{"wrong prefix", "", "openebs/volume-candidate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			b := zfsBuild(t, interceptor.Funcs{})
+			b.snapshotUID = tc.uid
+			var base core.PersistentVolumeClaim
+			if err := b.Get(ctx, client.ObjectKey{Namespace: b.template.Namespace, Name: b.name}, &base); err != nil {
+				t.Fatal(err)
+			}
+			base.Annotations = map[string]string{snapshotBarrierKey: tc.record}
+			if err := b.Update(ctx, &base); err != nil {
+				t.Fatal(err)
+			}
+			key, err := b.snapshotBarrier(ctx)
+			if err == nil || key != (client.ObjectKey{}) || b.snapshotUID != tc.uid {
+				t.Fatalf("unexpected recovery result: key=%v uid=%q err=%v", key, b.snapshotUID, err)
+			}
+		})
+	}
+}

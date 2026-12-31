@@ -47,6 +47,8 @@ graft wait pr-412 --namespace "$ns" --uid "$uid"
 
 The [CLI](docs/cli.md) returns the endpoint and Secret name. A trusted deployment controller can mount that Secret in a client Pod labeled `graft.dev/client` with the branch UID in the preview namespace. Keep the UID for cleanup.
 
+A Ready branch has published its credentials and passed a local database check. A new client Pod may still be waiting for network policy updates. Before applying a migration, run an [authenticated read](tools/connectivity/README.md#first-client-read) from the client Pod.
+
 ```bash
 graft delete pr-412 --namespace "$ns" --uid "$uid" --request-id billing:412
 ```
@@ -74,7 +76,8 @@ Read the [operator guide](tools/m1/README.md) for the client Secret, TLS configu
 | `make envtest` | CRD defaults, validation and status behavior on a local API server and etcd |
 | `make generate manifests` | Regenerates Go deep copies and CRDs for review |
 | `make test-helm` | Chart lint, rendered RBAC, admission settings and isolation tests with Helm 3.19.4 |
-| `make m3` | Two Helm releases, live migrations, quota enforcement, upgrade, PR events and ordered teardown |
+| `make m3` | Two Helm releases, live migrations, quota enforcement, upgrade, local PR events, manager outage and ordered teardown |
+| `make endurance` | [24 hours of migrations](tools/endurance/README.md), expiry, snapshot rotation, memory sampling and storage checks in two teams |
 | `make test-postgres` | Importer and restored-data checks with local `initdb` and `pg_ctl` on PATH |
 | `make m2` | Refresh and revoke managed snapshots in a fresh VM |
 | `make m2-group` | Optional CSI group capture, partial rollback and split WAL restore |
@@ -85,6 +88,7 @@ Read the [operator guide](tools/m1/README.md) for the client Secret, TLS configu
 | `make failover` | [Recover PostgreSQL after worker power loss](tools/failover/README.md) using two Longhorn replicas in two VMs on one host |
 | `make partitions` | [Interrupt worker API and replica connectivity](tools/failover/README.md#connectivity-failures) three times each, verify acknowledged writes, then test worker power loss |
 | `make pressure` | [Cold and cached startup, storage exhaustion and manager API interruption](tools/pressure/README.md) inside a single disposable VM |
+| `make zfscheck` | [Compare ZFS metadata and reclamation](tools/zfscheck/README.md) with a fixed snapshot and periodic replacement |
 | `make workloads` | [Ten bursts of 100 requests](tools/workloads/README.md), authenticated queries, migrations, measured write allocation and quota reuse |
 | `make demo` | Real PostgreSQL, networking, reconciliation and storage cleanup in a fresh VM |
 | `make m0 > m0.json` | Standalone [storage feasibility probe](tools/m0/README.md) with block usage and timing data |

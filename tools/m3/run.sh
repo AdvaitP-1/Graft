@@ -3,11 +3,9 @@ set -euo pipefail
 cd /tmp/graft-lab
 source tools/m1/guest.sh
 [[ $(hostname) == lima-graft-m0-m3-* && -f /var/tmp/graft-vdev ]] || exit 1
-export PG_IMAGE=docker.io/library/postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 
 bash tools/m1/image.sh manager graft-manager m3
-kubectl apply -f config/crd/bases
-kubectl wait --for=condition=Established crd/databasebranches.graft.dev crd/databasetemplates.graft.dev
+bash tools/helm/crds.sh
 
 denied() {
     local verdict
@@ -24,6 +22,11 @@ install_team() {
     bash tools/policy/check.sh --before-enable "$team"
     GRAFT_RUNTIME_NAMESPACE=$runtime bash tools/m1/seed.sh
     helm upgrade "$team" charts/graft -n "$system" --reuse-values --set requesterEnabled=true --wait
+    kubectl -n "$system" get deployment graft-manager -o jsonpath='{.spec.template.spec.containers[0].args[*]}' |
+        grep -Fw -- '--immediate-storage-class=graft-zfs' >/dev/null || fail "missing immediate binding configuration"
+    kubectl auth can-i --as="$manager" watch persistentvolumeclaims -n "$runtime" --quiet
+    denied "$manager" list persistentvolumeclaims -n "graft-$other-db"
+    denied "$manager" watch persistentvolumeclaims -n "$preview"
     bash tools/policy/check.sh "$team"
     bash tools/m3/budgets.sh "$team"
 
@@ -41,16 +44,20 @@ install_team() {
 
 install_team alpha beta
 install_team beta alpha
-python3 -B tools/m3/lifecycle.py
-python3 -B tools/m3/events.py
+echo "Both teams installed and verified after ${SECONDS}s"
+if [[ ${GRAFT_SOAK_SECONDS:-0} == 0 ]]; then
+    python3 -B tools/m3/lifecycle.py
+    python3 -B tools/m3/events.py
+    python3 -B tools/reliability/run.py
+else
+    python3 -B tools/endurance/run.py
+fi
 
 for team in alpha beta; do
     ns=graft-$team-db
     assert_empty kubectl -n "$ns" get pods,pvc,service,secret,networkpolicy -l graft.dev/branch-uid
     assert_empty kubectl -n "graft-$team-preview" get databasebranches,secrets,pods
-    kubectl -n "$ns" delete databasetemplate main-pg
-    kubectl -n "$ns" delete volumesnapshot golden --timeout=90s
-    kubectl -n "$ns" delete pvc seed --timeout=90s
+    bash tools/m3/rotate.sh "$team" --remove
     bash tools/helm/uninstall.sh "$team"
     assert_empty kubectl -n "graft-$team-preview" get rolebinding,role,resourcequota
     assert_empty kubectl -n "$ns" get rolebinding,role,networkpolicy,resourcequota,limitrange

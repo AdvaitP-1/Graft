@@ -63,15 +63,15 @@ func (b build) pod(check bool) *core.Pod {
 	db := core.Container{
 		Name: "postgres", Image: postgres.Image, ImagePullPolicy: core.PullIfNotPresent,
 		Command:   []string{"/bin/sh", "-ec", databaseScript, "database", meta.Labels[stageLabel]},
-		Env:       []core.EnvVar{{Name: "PGDATA", Value: "/var/lib/postgresql/18/docker"}},
+		Env:       []core.EnvVar{{Name: "PGDATA", Value: postgres.DataDirectory}},
 		Resources: limits, SecurityContext: security,
-		VolumeMounts: []core.VolumeMount{{Name: "data", MountPath: "/var/lib/postgresql"}, {Name: "work", MountPath: "/work"}},
+		VolumeMounts: []core.VolumeMount{{Name: "data", MountPath: postgres.DataMount}, {Name: "work", MountPath: "/work"}},
 	}
 	spec := core.PodSpec{
 		AutomountServiceAccountToken: new(false), RestartPolicy: core.RestartPolicyNever,
 		ActiveDeadlineSeconds: new(int64(buildLimit.Seconds())),
 		SecurityContext: &core.PodSecurityContext{
-			RunAsNonRoot: new(true), RunAsUser: new(int64(999)), RunAsGroup: new(int64(999)), FSGroup: new(int64(999)),
+			RunAsNonRoot: new(true), RunAsUser: new(postgres.UserID), RunAsGroup: new(postgres.UserID), FSGroup: new(postgres.UserID),
 			FSGroupChangePolicy: new(core.FSGroupChangeOnRootMismatch),
 			SeccompProfile:      &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault},
 		},

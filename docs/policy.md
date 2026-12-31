@@ -17,7 +17,11 @@ The [admission policy](../charts/graft/templates/policy.yaml) matches branch cre
 
 ## Verify admission before handing out access
 
-Use a platform administrator context with permission to create branches and impersonate the requester. Keep one branch slot free. On a fresh cluster the [quota controller](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/resourcequota/config/v1alpha1/defaults.go) may need a full five-minute resync to discover branch usage. The check waits up to six minutes and stops if accounting is still unavailable. The checks use server-side dry runs. They need no database or existing template.
+Use a platform administrator context with permission to create branches and impersonate the requester. Keep one branch slot free. The checks use server-side dry runs. They need no database or existing template.
+
+In Kubernetes 1.36 the quota controller [checks discovery every 30 seconds](https://github.com/kubernetes/kubernetes/blob/v1.36.0/cmd/kube-controller-manager/app/core.go#L500-L507). A quota installed before the controller discovers DatabaseBranches can miss its first usage calculation and wait for the [five-minute resync](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/resourcequota/config/v1alpha1/defaults.go). The [CRD installer](../tools/helm/crds.sh) allows one discovery interval plus a five-second margin from the branch CRD's establishment time. Established CRDs older than that incur no delay.
+
+The [preflight](../tools/policy/check.sh) checks actual usage even after this delay. It logs the wait for each quota and stops after six minutes for branch counts or 90 seconds for runtime storage. If either times out, inspect the reported quota, CRD status and controller health. Repeat the check before enabling access. Never set quota status manually.
 
 1. Install with `requesterEnabled=false`. Run `bash tools/policy/check.sh --before-enable alpha`. It waits for quota accounting to initialize and admission to reject an administrator and verifies that requester creation is disabled.
 2. Upgrade with `requesterEnabled=true`. Run `bash tools/policy/check.sh alpha`. It checks the allowed TTL boundary, an excessive TTL where possible, an unapproved template, finalizers and owner references.

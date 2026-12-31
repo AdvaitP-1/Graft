@@ -14,6 +14,10 @@ Use only the host runner. The guest scripts expect a fresh cluster, grant themse
 4. Require a replacement writer Pod with a new UID on the server and the same claim, PV, CSI volume and server Secret. While Longhorn reports degraded replication, reconnect with the original client, confirm the acknowledged transaction and commit a second transaction.
 5. Restart the agent, wait for node readiness and remove the taint. Wait for both replicas to run on separate nodes and Longhorn to report healthy. Verify all four rows. Delete the branch and template and check Kubernetes and Longhorn storage inventories.
 
+## First attachment
+
+Before cutting power, the lab prints Kubernetes events for the new claim and writer. Compare provisioning, failed attachment attempts and the first successful attachment. Events can be aggregated or expire. Use the count and first and last timestamps when interpreting retries. Report this startup interval separately from the recovery timer, which starts after the worker is confirmed off.
+
 ## Connectivity failures
 
 Run `make partitions` to exercise the same two guests before the power cut. Allow extra time for three rounds of both faults and replica rebuilds. The host runner never changes the host firewall. It adds one temporary rule in the disposable worker at a time, removes it on exit and schedules a separate worker rollback after 210 seconds. Use only the runner in an isolated lab.

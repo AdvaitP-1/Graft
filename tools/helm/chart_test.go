@@ -67,6 +67,14 @@ func TestChartMatchesReviewedManagerAndRequester(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Offline renders cannot confirm the lab StorageClass binding mode.
+		if name == "manager/deployment.yaml" {
+			flag := []byte("- --immediate-storage-class=graft-zfs")
+			if bytes.Count(data, flag) != 1 {
+				t.Fatal("expected the lab manager to wait for graft-zfs binding")
+			}
+			data = bytes.Replace(data, flag, nil, 1)
+		}
 		for key, expected := range decode(t, []byte(replace.Replace(string(data)))) {
 			if expected.GetKind() == "ResourceQuota" {
 				continue

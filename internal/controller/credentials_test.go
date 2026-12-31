@@ -100,3 +100,52 @@ func TestCredentialPublicationRecoversLostUpdate(t *testing.T) {
 		t.Fatal("retry did not reuse committed credentials")
 	}
 }
+
+func TestPublicationRejectsAlteredClientSecret(t *testing.T) {
+	ctx := t.Context()
+	b := desiredBranch()
+	template, snapshot := approvedSource()
+	base := branchClient(t, b, template, snapshot)
+	for range 3 {
+		step(t, base, b, b.CreationTimestamp.Time)
+	}
+	pinned := currentBranch(t, base, b)
+	r := Reconciler{RuntimeNamespace: "runtime", Client: base}
+	server, err := r.serverSecret(ctx, pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.publish(ctx, pinned, server); err != nil {
+		t.Fatal(err)
+	}
+
+	var published corev1.Secret
+	key := client.ObjectKey{Namespace: b.Namespace, Name: resourceName(b)}
+	if err := base.Get(ctx, key, &published); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, alter := range map[string]func(*corev1.Secret){
+		"no controller": func(s *corev1.Secret) { s.OwnerReferences = nil },
+		"foreign label": func(s *corev1.Secret) { s.Labels[ownerLabel] = "other" },
+		"mutable":       func(s *corev1.Secret) { s.Immutable = new(false) },
+		"partial":       func(s *corev1.Secret) { delete(s.Data, "ca.crt") },
+		"server key":    func(s *corev1.Secret) { s.Data["tls.key"] = server.Data["tls.key"] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			secret := published.DeepCopy()
+			alter(secret)
+			r := Reconciler{RuntimeNamespace: "runtime", Client: branchClient(t, pinned, template, snapshot, secret)}
+			if err := r.publish(t.Context(), pinned, server); !errors.Is(err, errConflict) {
+				t.Fatalf("expected credential conflict, got %v", err)
+			}
+			var current corev1.Secret
+			if err := r.Get(t.Context(), key, &current); err != nil {
+				t.Fatal(err)
+			}
+			if current.ResourceVersion != secret.ResourceVersion {
+				t.Fatal("altered credentials were overwritten")
+			}
+		})
+	}
+}

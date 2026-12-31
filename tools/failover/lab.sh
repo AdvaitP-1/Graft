@@ -42,7 +42,7 @@ for vm in "$server" "$agent"; do
 done
 
 on_server bash -se -- "$server" <tools/m0/setup.sh
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - config examples tools -C "$work" manager |
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - config examples tools internal/postgres/image.txt -C "$work" manager |
     on_server tar --exclude='._*' --no-same-owner -xf -
 pin_controller() {
     on_server kubectl -n kube-system patch deployment "$1" --type=merge \

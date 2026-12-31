@@ -4,10 +4,12 @@ package publication
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
 	graft "github.com/AdvaitP-1/Graft/api/v1alpha1"
+	"github.com/AdvaitP-1/Graft/internal/inventory"
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,8 +17,9 @@ import (
 )
 
 var (
-	ErrInUse   = errors.New("snapshot generation is still in use")
-	errUnknown = errors.New("unknown snapshot generation")
+	ErrUncertain = errors.New("publication outcome unknown")
+	ErrInUse     = errors.New("snapshot generation is still in use")
+	errUnknown   = errors.New("unknown snapshot generation")
 )
 
 const maxHistory = 128
@@ -41,20 +44,8 @@ func Publish(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, sn
 	if err := validate(t); err != nil {
 		return err
 	}
-	if snap.Namespace != t.Namespace || snap.Name == "" || snap.UID == "" ||
-		snap.Status == nil || snap.Status.BoundVolumeSnapshotContentName == nil || *snap.Status.BoundVolumeSnapshotContentName == "" {
-		return errors.New("expected a bound snapshot in the template namespace")
-	}
-	var current snapshotv1.VolumeSnapshot
-	if err := c.Get(ctx, client.ObjectKeyFromObject(snap), &current); err != nil {
+	if err := verifySnapshot(ctx, c, t.Namespace, snap); err != nil {
 		return err
-	}
-	s := current.Status
-	if current.UID != snap.UID || !current.DeletionTimestamp.IsZero() ||
-		s == nil || s.Error != nil || s.ReadyToUse == nil || !*s.ReadyToUse ||
-		s.BoundVolumeSnapshotContentName == nil || *s.BoundVolumeSnapshotContentName != *snap.Status.BoundVolumeSnapshotContentName ||
-		s.RestoreSize == nil || s.RestoreSize.Sign() <= 0 {
-		return errors.New("snapshot changed or cannot be restored")
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -79,7 +70,32 @@ func Publish(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, sn
 		SnapshotRef: snap.Name, SnapshotUID: string(snap.UID),
 		PublishedAt: metav1.NewTime(now), ExpiresAt: metav1.NewTime(expiresAt),
 	}
-	return c.Status().Update(ctx, next)
+	err := c.Status().Update(ctx, next)
+	if err != nil && !apierrors.IsConflict(err) {
+		return fmt.Errorf("%w: %w", ErrUncertain, err)
+	}
+	return err
+}
+
+func verifySnapshot(ctx context.Context, c client.Reader, namespace string, snap *snapshotv1.VolumeSnapshot) error {
+	if snap.Namespace != namespace || snap.Name == "" || snap.UID == "" ||
+		snap.Status == nil || snap.Status.BoundVolumeSnapshotContentName == nil || *snap.Status.BoundVolumeSnapshotContentName == "" {
+		return errors.New("expected a bound snapshot in the template namespace")
+	}
+	var current snapshotv1.VolumeSnapshot
+	if err := c.Get(ctx, client.ObjectKeyFromObject(snap), &current); err != nil {
+		return err
+	}
+	if current.UID != snap.UID || !current.DeletionTimestamp.IsZero() || !restorable(current.Status, *snap.Status.BoundVolumeSnapshotContentName) {
+		return errors.New("snapshot changed or cannot be restored")
+	}
+	return nil
+}
+
+func restorable(s *snapshotv1.VolumeSnapshotStatus, content string) bool {
+	return s != nil && s.Error == nil && s.ReadyToUse != nil && *s.ReadyToUse &&
+		s.BoundVolumeSnapshotContentName != nil && *s.BoundVolumeSnapshotContentName == content &&
+		s.RestoreSize != nil && s.RestoreSize.Sign() > 0
 }
 
 func Revoke(ctx context.Context, c client.Client, t *graft.DatabaseTemplate, uid string) error {
@@ -131,22 +147,14 @@ func WalkPins(ctx context.Context, c client.Reader, previewNamespace string, vis
 	if previewNamespace == "" {
 		return errors.New("expected a preview namespace")
 	}
-	options := &client.ListOptions{Namespace: previewNamespace, Limit: 500}
-	for {
-		var branches graft.DatabaseBranchList
-		if err := c.List(ctx, &branches, options); err != nil {
-			return err
-		}
+	return inventory.Walk(ctx, c, func(branches *graft.DatabaseBranchList) error {
 		for i := range branches.Items {
 			if branch := &branches.Items[i]; branch.Status.SnapshotUID != "" {
 				visit(branch)
 			}
 		}
-		if branches.Continue == "" {
-			return nil
-		}
-		options.Continue = branches.Continue
-	}
+		return nil
+	}, client.InNamespace(previewNamespace))
 }
 
 // Retire forgets a previous generation only after both its branches and snapshot are gone.

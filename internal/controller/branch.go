@@ -22,8 +22,9 @@ const (
 
 type Reconciler struct {
 	client.Client
-	RuntimeNamespace string
-	Now              func() time.Time
+	RuntimeNamespace      string
+	ImmediateStorageClass string
+	Now                   func() time.Time
 }
 
 func (r *Reconciler) now() time.Time {
@@ -93,6 +94,9 @@ func (r *Reconciler) advance(ctx context.Context, branch *graft.DatabaseBranch) 
 	}
 
 	ready, err := r.provision(ctx, branch, template, snapshot)
+	if errors.Is(err, errWaitingForVolume) {
+		return progress{"Provisioning", "WaitingForVolume", "Waiting for the storage claim to bind", retryInterval}, nil
+	}
 	if errors.Is(err, errConflict) {
 		_, stopErr := r.isolate(ctx, branch)
 		return failed("ResourceConflict", "A branch resource is missing or has unexpected ownership or configuration"), stopErr

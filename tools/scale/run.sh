@@ -3,7 +3,6 @@ set -euo pipefail
 cd /tmp/graft-lab
 source tools/m1/guest.sh
 [[ $(hostname) == lima-graft-m0-scale-* ]] || exit 1
-export PG_IMAGE=docker.io/library/postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 
 requester=system:serviceaccount:graft-preview:graft-requester
 denied() {
@@ -22,7 +21,7 @@ wait_quota() {
     done
 }
 
-bash tools/m1/install.sh
+bash tools/m1/install.sh --with-quota
 bash tools/m1/seed.sh
 kubectl apply -f config/tenancy/access.yaml
 bash config/tenancy/render.sh beta | kubectl apply -f -

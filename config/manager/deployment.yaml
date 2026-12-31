@@ -50,6 +50,7 @@ spec:
             - --preview-namespace=graft-preview
             - --runtime-namespace=graft-db
             - --leader-election-namespace=graft-system
+            - --immediate-storage-class=graft-zfs
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
